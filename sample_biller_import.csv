@@ -1,0 +1,9 @@
+Medicine Name,Generic Name,Category,Manufacturer,Batch No,MRP,GST%,Qty,Min Stock,Expiry Date,Rack
+Dolo 650,Paracetamol 650mg,Tablet,Micro Labs,DL26A1,32.00,12,120,20,2027-08-31,A-01
+Paracip 500,Paracetamol 500mg,Tablet,Cipla,PC502,14.50,12,150,25,09/2027,A-02
+Augmentin 625 Duo,Amoxicillin 500mg + Clavulanic Acid 125mg,Tablet,GSK,AG625,223.00,12,40,12,Nov-2027,B-01
+Azithral 500,Azithromycin 500mg,Tablet,Alembic,AZ552,119.00,12,60,15,2027-10-31,B-04
+Pan-D,Pantoprazole 40mg + Domperidone 30mg,Capsule,Alkem,PD814,199.00,12,75,15,2028-02-29,C-02
+Allegra 120,Fexofenadine 120mg,Tablet,Sanofi,AL120,238.00,12,30,10,07/2027,C-04
+Shelcal 500,Calcium 500mg + Vitamin D3,Tablet,Torrent,SH500,144.00,12,90,20,2028-01-31,D-03
+Becosules Z,Vitamin B-Complex + Zinc,Capsule,Pfizer,BZ401,54.00,12,110,20,2027-12-31,D-05

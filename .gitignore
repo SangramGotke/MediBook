@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+
+# Local runtime database & browser desktop profile
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# PyInstaller build outputs
+build/
+dist/
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db

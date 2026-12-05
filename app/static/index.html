@@ -1,0 +1,772 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MediBook — Desktop Medical Assistance &amp; Billing</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- Auth Gate (First-Time Admin Setup or Sign In) -->
+  <div id="authGate" class="auth-gate hidden">
+    <div class="auth-card">
+      <div class="auth-brand">
+        <div class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 5v14M5 12h14" />
+          </svg>
+        </div>
+        <div>
+          <h1>MediBook Desktop</h1>
+          <p class="muted">Offline Medical Assistance · SQLite Local Vault</p>
+        </div>
+      </div>
+
+      <!-- First-Run Admin Setup -->
+      <form id="setupForm" class="auth-form hidden">
+        <div class="setup-callout">
+          <strong>First-Time Setup:</strong> Create the primary Admin account to unlock user roles, privilege design, and offline billing.
+        </div>
+        <label class="field">
+          <span>Admin Full Name</span>
+          <input type="text" name="full_name" class="input" placeholder="e.g. Dr. Sangram Gotke" required />
+        </label>
+        <label class="field">
+          <span>Admin Username</span>
+          <input type="text" name="username" class="input" placeholder="e.g. admin" required />
+        </label>
+        <label class="field">
+          <span>Password / PIN (min 4 chars)</span>
+          <input type="password" name="password" class="input" minlength="4" placeholder="Create password or PIN" required />
+        </label>
+        <button type="submit" class="btn btn-primary btn-lg btn-block">Create Admin &amp; Launch MediBook</button>
+      </form>
+
+      <!-- Standard Login -->
+      <form id="loginForm" class="auth-form hidden">
+        <label class="field">
+          <span>Username</span>
+          <input type="text" name="username" id="loginUsername" class="input" placeholder="Enter your username" autocomplete="username" required />
+        </label>
+        <label class="field">
+          <span>Password / PIN</span>
+          <input type="password" name="password" id="loginPassword" class="input" placeholder="Enter password or PIN" autocomplete="current-password" required />
+        </label>
+        <button type="submit" class="btn btn-primary btn-lg btn-block">Sign In Offline</button>
+      </form>
+    </div>
+  </div>
+
+  <div id="appShell" class="app-shell hidden">
+    <!-- Top Navigation Bar -->
+    <header class="topbar no-print">
+      <div class="brand" id="brandHomeBtn" title="Go to home workspace">
+        <div class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 5v14M5 12h14" />
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title" id="headerShopName">MediBook</div>
+          <div class="brand-sub">Offline Desktop Medical Assistant</div>
+        </div>
+      </div>
+
+      <nav class="nav-pills" role="tablist" aria-label="Main sections">
+        <button class="nav-pill" data-tab="billing" data-perm="can_bill" role="tab">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2"/><rect x="9" y="3" width="6" height="4" rx="1"/><path d="M9 12h6M9 16h4"/></svg>
+          Quick Bill
+        </button>
+        <button class="nav-pill" data-tab="medicines" data-perm-any="can_bill,can_manage_inventory,can_view_reports" role="tab">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="m10.5 20.5 10-10a4.95 4.95 0 1 0-7-7l-10 10a4.95 4.95 0 1 0 7 7Z"/><path d="m8.5 8.5 7 7"/></svg>
+          Medicines
+        </button>
+        <button class="nav-pill" data-tab="csv" data-perm="can_import_csv" role="tab">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+          Biller CSV
+        </button>
+        <button class="nav-pill" data-tab="overview" data-perm="can_view_reports" role="tab">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>
+          Overview
+        </button>
+        <button class="nav-pill" data-tab="history" data-perm-any="can_view_reports,can_bill" role="tab">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 15"/></svg>
+          Bills
+        </button>
+        <button class="nav-pill" data-tab="users" data-perm="can_manage_users" role="tab">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+          App Users
+        </button>
+        <button class="nav-pill" data-tab="settings" data-perm="can_manage_settings" role="tab">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+          Shop
+        </button>
+      </nav>
+
+      <div class="topbar-right">
+        <span class="offline-pill" id="realtimePill" title="Local SQLite + Realtime Sync Active">
+          <span class="dot-green"></span> Offline Live
+        </span>
+        <div class="user-chip" id="activeUserChip">
+          <span id="activeUserName">User</span>
+          <span class="badge badge-blue" id="activeUserRole">role</span>
+        </div>
+        <button class="btn btn-primary btn-sm" id="quickAddMedBtn" data-perm="can_manage_inventory">+ Add Tablet</button>
+        <button class="btn btn-soft btn-sm" id="logoutBtn" title="Switch user or sign out">Switch User</button>
+      </div>
+    </header>
+
+    <!-- Empty Inventory Onboarding Banner -->
+    <div id="emptyBanner" class="empty-banner hidden no-print">
+      <div>
+        <strong>Your shelf is empty right now.</strong>
+        <span>Add tablets manually, upload a biller CSV file, or load 14 sample medicines to test billing in 1 click.</span>
+      </div>
+      <div class="empty-banner-actions">
+        <button class="btn btn-green btn-sm" id="loadSampleBtn" data-perm="can_manage_inventory">Load Sample Medicines</button>
+        <button class="btn btn-soft btn-sm" id="goCsvBtn" data-perm="can_import_csv">Import Biller CSV</button>
+      </div>
+    </div>
+
+    <!-- Main Views -->
+    <main class="main-content no-print">
+      <!-- 1. QUICK BILL POS -->
+      <section id="tab-billing" class="tab-panel">
+        <div class="pos-layout">
+          <div class="card pos-picker">
+            <div class="card-head">
+              <div>
+                <h2>Find Medicine or Generic Salt</h2>
+                <p class="muted">Type brand name, salt composition, rack, or batch (press <kbd>/</kbd>)</p>
+              </div>
+              <div class="chip-group" id="posFilterChips">
+                <button class="chip active" data-pos-filter="sellable">In Stock &amp; Valid</button>
+                <button class="chip" data-pos-filter="all">Show All</button>
+              </div>
+            </div>
+
+            <div class="search-wrap">
+              <svg class="search-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg>
+              <input type="search" id="posSearchInput" class="input search-input" placeholder="Search Dolo 650, Paracetamol, Azithromycin, Rack A-01..." autocomplete="off" />
+            </div>
+
+            <div id="posMedGrid" class="pos-med-grid"></div>
+          </div>
+
+          <div class="card pos-cart">
+            <div class="card-head">
+              <div>
+                <h2>Customer Bill</h2>
+                <p class="muted" id="cartItemCountLabel">0 items added</p>
+              </div>
+              <button class="btn btn-ghost btn-sm text-red" id="clearCartBtn">Clear</button>
+            </div>
+
+            <div class="cart-customer-grid">
+              <label class="field">
+                <span>Patient / Customer</span>
+                <input type="text" id="billCustomerName" class="input" placeholder="Walk-in Customer" />
+              </label>
+              <label class="field">
+                <span>Phone (optional)</span>
+                <input type="text" id="billCustomerPhone" class="input" placeholder="Phone number" />
+              </label>
+              <label class="field">
+                <span>Doctor (optional)</span>
+                <input type="text" id="billDoctorName" class="input" placeholder="Dr. Name" />
+              </label>
+              <label class="field">
+                <span>Payment Mode</span>
+                <select id="billPaymentMode" class="input">
+                  <option value="Cash">Cash</option>
+                  <option value="UPI">UPI</option>
+                  <option value="Card">Card</option>
+                  <option value="Other">Other</option>
+                </select>
+              </label>
+            </div>
+
+            <div id="cartItemsList" class="cart-items-list">
+              <div class="cart-empty">
+                <div class="cart-empty-icon">+</div>
+                <p>Tap any valid medicine on the left to add it to the bill.</p>
+              </div>
+            </div>
+
+            <div class="cart-summary">
+              <div class="summary-controls">
+                <label class="inline-field">
+                  <span>Discount %</span>
+                  <input type="number" id="billDiscountPct" class="input input-xs" min="0" max="100" step="0.5" value="0" />
+                </label>
+                <label class="toggle-check">
+                  <input type="checkbox" id="billTaxInclusive" checked />
+                  <span>Rates include GST (MRP)</span>
+                </label>
+              </div>
+
+              <div class="summary-rows">
+                <div class="summary-row"><span>Subtotal</span><strong id="cartSubtotal" class="num">₹0.00</strong></div>
+                <div class="summary-row"><span>Discount</span><strong id="cartDiscount" class="num text-green">-₹0.00</strong></div>
+                <div class="summary-row"><span id="cartTaxLabel">GST (Included)</span><strong id="cartTax" class="num">₹0.00</strong></div>
+                <div class="summary-row grand"><span>Grand Total</span><strong id="cartGrandTotal" class="num">₹0.00</strong></div>
+              </div>
+
+              <button class="btn btn-green btn-lg btn-block" id="generateBillBtn" disabled>
+                Generate &amp; Print Bill
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2. MEDICINES INVENTORY -->
+      <section id="tab-medicines" class="tab-panel">
+        <div class="card">
+          <div class="toolbar">
+            <div class="toolbar-left">
+              <div class="search-wrap search-wrap-sm">
+                <svg class="search-icon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg>
+                <input type="search" id="invSearchInput" class="input search-input" placeholder="Search tablet, generic name, batch, rack..." />
+              </div>
+
+              <select id="invStatusFilter" class="input input-select">
+                <option value="all">All Status</option>
+                <option value="valid">Valid Expiry</option>
+                <option value="expiring_soon">Expiring Soon</option>
+                <option value="expired">Expired</option>
+                <option value="low_stock">Low Stock</option>
+                <option value="out_of_stock">Out of Stock</option>
+              </select>
+
+              <select id="invCategoryFilter" class="input input-select">
+                <option value="all">All Forms</option>
+                <option value="Tablet">Tablet</option>
+                <option value="Capsule">Capsule</option>
+                <option value="Syrup">Syrup</option>
+                <option value="Injection">Injection</option>
+                <option value="Ointment">Ointment</option>
+                <option value="Drops">Drops</option>
+                <option value="Powder">Powder</option>
+                <option value="Inhaler">Inhaler</option>
+                <option value="Other">Other</option>
+              </select>
+
+              <select id="invSortSelect" class="input input-select">
+                <option value="name">Sort: Name A–Z</option>
+                <option value="expiry">Sort: Nearest Expiry</option>
+                <option value="stock_asc">Sort: Lowest Stock</option>
+                <option value="rate_asc">Sort: Rate Low–High</option>
+                <option value="rate_desc">Sort: Rate High–Low</option>
+                <option value="recent">Sort: Recently Updated</option>
+              </select>
+            </div>
+
+            <div class="toolbar-right">
+              <a class="btn btn-soft btn-sm" href="/api/medicines/export/csv" data-perm-any="can_import_csv,can_manage_inventory">Export CSV</a>
+              <button class="btn btn-primary btn-sm" id="addMedicineBtn" data-perm="can_manage_inventory">+ Add Medicine</button>
+            </div>
+          </div>
+
+          <div class="table-meta">
+            <span id="invCountLabel" class="muted">Loading medicines...</span>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Tablet / Medicine</th>
+                  <th>Generic / Salt Name</th>
+                  <th>Form &amp; Batch</th>
+                  <th class="num">Rate (MRP)</th>
+                  <th class="num">Stock</th>
+                  <th>Expiry Date</th>
+                  <th>Rack</th>
+                  <th class="actions-col">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="invTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. CSV BILLER IMPORT -->
+      <section id="tab-csv" class="tab-panel">
+        <div class="csv-grid">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Import Biller / Distributor CSV</h2>
+                <p class="muted">Upload CSV sheets from billers to add or update tablets, generic names, rates, stock, and expiry dates in seconds.</p>
+              </div>
+              <a class="btn btn-soft btn-sm" href="/api/medicines/csv-template">Download Sample CSV</a>
+            </div>
+
+            <div id="csvDropZone" class="drop-zone" tabindex="0" role="button" aria-label="Upload CSV file">
+              <input type="file" id="csvFileInput" accept=".csv,text/csv" hidden />
+              <div class="drop-icon">
+                <svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+              </div>
+              <div class="drop-title">Drop biller CSV file here or <span class="link-blue">browse from computer</span></div>
+              <div class="drop-sub">Supports comma, semicolon, or tab CSVs · Auto-detects headers like <code>name</code>, <code>generic_name</code>/<code>salt</code>, <code>rate</code>/<code>mrp</code>, <code>stock</code>/<code>qty</code>, <code>expiry_date</code></div>
+            </div>
+
+            <div class="csv-tips">
+              <div class="tip-box">
+                <strong>Flexible Dates Accepted</strong>
+                <span><code>2027-08-31</code>, <code>31-08-2027</code>, <code>08/2027</code>, or <code>Aug-2027</code></span>
+              </div>
+              <div class="tip-box">
+                <strong>Smart Upsert Matching</strong>
+                <span>Matches existing Brand + Batch automatically so restocking from billers is effortless.</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="card hidden" id="csvPreviewCard">
+            <div class="card-head">
+              <div>
+                <h2>Import Preview</h2>
+                <p class="muted" id="csvPreviewSummary"></p>
+              </div>
+              <div class="csv-commit-controls">
+                <select id="csvImportMode" class="input input-select">
+                  <option value="upsert_add">Update existing &amp; ADD stock (Recommended)</option>
+                  <option value="upsert_replace">Update existing &amp; REPLACE stock</option>
+                  <option value="insert_only">Insert all as new entries</option>
+                </select>
+                <button class="btn btn-green" id="csvCommitBtn">Confirm &amp; Import</button>
+              </div>
+            </div>
+
+            <div id="csvColumnBadges" class="badge-row"></div>
+            <div id="csvErrorsBox" class="error-box hidden"></div>
+
+            <div class="table-wrap preview-table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Name</th>
+                    <th>Generic Name</th>
+                    <th>Batch</th>
+                    <th class="num">Rate</th>
+                    <th class="num">Stock</th>
+                    <th>Expiry</th>
+                    <th>Rack</th>
+                  </tr>
+                </thead>
+                <tbody id="csvPreviewBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4. OVERVIEW DASHBOARD -->
+      <section id="tab-overview" class="tab-panel">
+        <div class="bento-kpis">
+          <div class="kpi-card kpi-green">
+            <div class="kpi-label">Today's Revenue</div>
+            <div class="kpi-value num" id="kpiTodayRevenue">₹0.00</div>
+            <div class="kpi-sub" id="kpiTodayBills">0 bills today</div>
+          </div>
+          <div class="kpi-card kpi-blue">
+            <div class="kpi-label">Medicines on Shelf</div>
+            <div class="kpi-value num" id="kpiTotalMeds">0</div>
+            <div class="kpi-sub" id="kpiTotalUnits">0 total units</div>
+          </div>
+          <div class="kpi-card kpi-amber">
+            <div class="kpi-label">Expiring Soon</div>
+            <div class="kpi-value num" id="kpiExpiringSoon">0</div>
+            <div class="kpi-sub" id="kpiLowStock">0 low stock items</div>
+          </div>
+          <div class="kpi-card kpi-red">
+            <div class="kpi-label">Expired / Out of Stock</div>
+            <div class="kpi-value num" id="kpiExpiredCount">0</div>
+            <div class="kpi-sub" id="kpiOutStock">0 out of stock</div>
+          </div>
+        </div>
+
+        <div class="bento-panels">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Expiry Radar</h2>
+                <p class="muted">Expired or expiring within warning window</p>
+              </div>
+              <button class="btn btn-soft btn-sm" id="viewAllExpiringBtn">View in Inventory</button>
+            </div>
+            <div id="dashExpiryList" class="alert-list"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Low Stock Radar</h2>
+                <p class="muted">Items at or below minimum stock alert</p>
+              </div>
+              <button class="btn btn-soft btn-sm" id="viewAllLowStockBtn">Restock List</button>
+            </div>
+            <div id="dashStockList" class="alert-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5. BILL HISTORY -->
+      <section id="tab-history" class="tab-panel">
+        <div class="card">
+          <div class="toolbar">
+            <div class="search-wrap search-wrap-sm">
+              <svg class="search-icon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg>
+              <input type="search" id="billSearchInput" class="input search-input" placeholder="Search bill no, customer, phone, doctor..." />
+            </div>
+            <div class="muted" id="billHistoryCount"></div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Bill No</th>
+                  <th>Date &amp; Time</th>
+                  <th>Customer</th>
+                  <th>Billed By</th>
+                  <th>Payment</th>
+                  <th class="num">Units</th>
+                  <th class="num">Total</th>
+                  <th>Status</th>
+                  <th class="actions-col">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="billHistoryBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 6. APP USERS, REALTIME VIEW & PRIVILEGE DESIGNER -->
+      <section id="tab-users" class="tab-panel">
+        <div class="users-layout">
+          <!-- Left Column: Realtime Team View & Live Audit Feed -->
+          <div class="users-left-col">
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2>App Users &amp; Realtime Presence</h2>
+                  <p class="muted">Live team directory · Click any person to edit roles or privileges in real time</p>
+                </div>
+                <div class="toolbar-right">
+                  <span class="badge badge-green" id="onlineUsersBadge">0 Online</span>
+                  <button type="button" class="btn btn-soft btn-sm" id="newUserModeBtn">+ Design New User</button>
+                </div>
+              </div>
+
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Person</th>
+                      <th>Role</th>
+                      <th>Live Status</th>
+                      <th>Active Privileges</th>
+                      <th class="actions-col">Manage</th>
+                    </tr>
+                  </thead>
+                  <tbody id="usersTableBody"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2>Realtime Activity Stream</h2>
+                  <p class="muted">Live audit feed of logins, bills, CSV imports, and privilege changes</p>
+                </div>
+              </div>
+              <div id="auditLogList" class="audit-list"></div>
+            </div>
+          </div>
+
+          <!-- Right Column: Privilege & Role Designer Studio -->
+          <div class="card user-designer-col">
+            <div class="card-head">
+              <div>
+                <h2 id="designerTitle">Design New User</h2>
+                <p class="muted" id="designerSubtitle">Assign role presets or customize granular privileges</p>
+              </div>
+              <button type="button" class="btn btn-ghost btn-sm" id="resetDesignerBtn">Reset</button>
+            </div>
+
+            <form id="userDesignerForm" class="designer-form">
+              <input type="hidden" name="id" id="designerUserId" />
+
+              <label class="field">
+                <span>Full Name *</span>
+                <input type="text" name="full_name" id="designerFullName" class="input" placeholder="e.g. Priya Deshmukh" required />
+              </label>
+
+              <div class="form-grid">
+                <label class="field">
+                  <span>Username *</span>
+                  <input type="text" name="username" id="designerUsername" class="input" placeholder="e.g. priya" required />
+                </label>
+                <label class="field">
+                  <span id="designerPasswordLabel">Password / PIN *</span>
+                  <input type="password" name="password" id="designerPassword" class="input" placeholder="Min 4 chars" />
+                </label>
+              </div>
+
+              <div class="form-grid">
+                <label class="field">
+                  <span>Role Preset</span>
+                  <select name="role" id="designerRole" class="input">
+                    <option value="admin">Admin (Full Control)</option>
+                    <option value="pharmacist">Pharmacist (POS + Stock + CSV)</option>
+                    <option value="biller" selected>Biller / Cashier (POS + Bills)</option>
+                    <option value="viewer">Viewer (Read-Only Reports)</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Account Status</span>
+                  <select name="is_active" id="designerActive" class="input">
+                    <option value="true">Active (Can Sign In)</option>
+                    <option value="false">Suspended (Blocked)</option>
+                  </select>
+                </label>
+              </div>
+
+              <div class="priv-section">
+                <div class="priv-header">
+                  <strong>Granular Privileges</strong>
+                  <span class="muted">Custom switches override preset</span>
+                </div>
+
+                <div class="priv-list" id="designerPrivList">
+                  <label class="priv-toggle">
+                    <div>
+                      <strong>Quick Bill POS</strong>
+                      <span>Create customer bills &amp; print receipts</span>
+                    </div>
+                    <input type="checkbox" data-perm-key="can_bill" />
+                  </label>
+                  <label class="priv-toggle">
+                    <div>
+                      <strong>Manage Medicines &amp; Rates</strong>
+                      <span>Add, edit, or delete tablets, rates, and expiry dates</span>
+                    </div>
+                    <input type="checkbox" data-perm-key="can_manage_inventory" />
+                  </label>
+                  <label class="priv-toggle">
+                    <div>
+                      <strong>Biller CSV Import &amp; Export</strong>
+                      <span>Upload wholesaler CSVs and export inventory</span>
+                    </div>
+                    <input type="checkbox" data-perm-key="can_import_csv" />
+                  </label>
+                  <label class="priv-toggle">
+                    <div>
+                      <strong>Void Bills &amp; Restore Stock</strong>
+                      <span>Cancel past paid invoices and return units to shelf</span>
+                    </div>
+                    <input type="checkbox" data-perm-key="can_void_bills" />
+                  </label>
+                  <label class="priv-toggle">
+                    <div>
+                      <strong>Overview &amp; Revenue Reports</strong>
+                      <span>View today's revenue, expiry radar, and bill history</span>
+                    </div>
+                    <input type="checkbox" data-perm-key="can_view_reports" />
+                  </label>
+                  <label class="priv-toggle">
+                    <div>
+                      <strong>Shop &amp; Receipt Settings</strong>
+                      <span>Edit pharmacy name, address, GSTIN, and alert days</span>
+                    </div>
+                    <input type="checkbox" data-perm-key="can_manage_settings" />
+                  </label>
+                  <label class="priv-toggle priv-admin-row">
+                    <div>
+                      <strong>Admin: Users &amp; Privileges</strong>
+                      <span>Create users, edit privileges, and view audit stream</span>
+                    </div>
+                    <input type="checkbox" data-perm-key="can_manage_users" />
+                  </label>
+                </div>
+              </div>
+
+              <div class="designer-preview">
+                <span class="muted">Live Access Preview:</span>
+                <div id="designerAccessPreview" class="badge-row" style="margin-top:6px;margin-bottom:0;"></div>
+              </div>
+
+              <button type="submit" class="btn btn-primary btn-lg btn-block" id="saveUserBtn">
+                Save User &amp; Privileges
+              </button>
+            </form>
+          </div>
+        </div>
+      </section>
+
+      <!-- 7. SHOP SETTINGS -->
+      <section id="tab-settings" class="tab-panel">
+        <div class="card settings-card">
+          <div class="card-head">
+            <div>
+              <h2>Pharmacy / Clinic Details</h2>
+              <p class="muted">Shown on printed receipts and expiry alerts. Stored offline in SQLite.</p>
+            </div>
+          </div>
+          <form id="settingsForm" class="form-grid">
+            <label class="field">
+              <span>Medical Store / Clinic Name</span>
+              <input type="text" name="shop_name" class="input" required />
+            </label>
+            <label class="field">
+              <span>Tagline</span>
+              <input type="text" name="shop_tagline" class="input" />
+            </label>
+            <label class="field field-span-2">
+              <span>Address</span>
+              <input type="text" name="shop_address" class="input" />
+            </label>
+            <label class="field">
+              <span>Phone Number</span>
+              <input type="text" name="shop_phone" class="input" />
+            </label>
+            <label class="field">
+              <span>Drug License No.</span>
+              <input type="text" name="license_no" class="input" />
+            </label>
+            <label class="field">
+              <span>GSTIN (Optional)</span>
+              <input type="text" name="gstin" class="input" />
+            </label>
+            <label class="field">
+              <span>Currency Symbol</span>
+              <input type="text" name="currency_symbol" class="input" maxlength="4" value="₹" />
+            </label>
+            <label class="field">
+              <span>Expiry Warning Window (Days)</span>
+              <input type="number" name="expiry_warning_days" class="input" min="1" max="365" value="60" />
+            </label>
+            <div class="field-span-2 form-actions">
+              <button type="submit" class="btn btn-primary">Save Shop Settings</button>
+            </div>
+          </form>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Add / Edit Medicine Modal -->
+  <dialog id="medicineModal" class="modal no-print">
+    <form method="dialog" id="medicineForm" class="modal-box">
+      <div class="modal-head">
+        <h3 id="medModalTitle">Add Medicine Tablet</h3>
+        <button type="button" class="icon-close" data-close-modal="medicineModal" aria-label="Close">&times;</button>
+      </div>
+      <input type="hidden" name="id" />
+      <div class="form-grid">
+        <label class="field">
+          <span>Tablet / Brand Name *</span>
+          <input type="text" name="name" class="input" placeholder="e.g. Dolo 650" required />
+        </label>
+        <label class="field">
+          <span>Generic / Salt Name</span>
+          <input type="text" name="generic_name" class="input" placeholder="e.g. Paracetamol 650mg" />
+        </label>
+        <label class="field">
+          <span>Form / Category</span>
+          <select name="category" class="input">
+            <option value="Tablet">Tablet</option>
+            <option value="Capsule">Capsule</option>
+            <option value="Syrup">Syrup</option>
+            <option value="Injection">Injection</option>
+            <option value="Ointment">Ointment</option>
+            <option value="Drops">Drops</option>
+            <option value="Powder">Powder</option>
+            <option value="Inhaler">Inhaler</option>
+            <option value="Surgical">Surgical</option>
+            <option value="Other">Other</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Manufacturer</span>
+          <input type="text" name="manufacturer" class="input" placeholder="e.g. Micro Labs" />
+        </label>
+        <label class="field">
+          <span>Rate / MRP *</span>
+          <input type="number" name="rate" class="input" step="0.01" min="0" placeholder="32.00" required />
+        </label>
+        <label class="field">
+          <span>GST %</span>
+          <input type="number" name="gst_percent" class="input" step="0.5" min="0" max="100" value="12" />
+        </label>
+        <label class="field">
+          <span>Stock Qty *</span>
+          <input type="number" name="stock" class="input" min="0" step="1" value="0" required />
+        </label>
+        <label class="field">
+          <span>Min Stock Alert</span>
+          <input type="number" name="min_stock" class="input" min="0" step="1" value="10" />
+        </label>
+        <label class="field">
+          <span>Expiry Date * (YYYY-MM-DD or MM/YYYY)</span>
+          <input type="text" name="expiry_date" class="input" placeholder="2027-08-31 or 08/2027" required />
+        </label>
+        <label class="field">
+          <span>Batch No</span>
+          <input type="text" name="batch_no" class="input" placeholder="e.g. DL26A1" />
+        </label>
+        <label class="field">
+          <span>Rack / Shelf Location</span>
+          <input type="text" name="rack_location" class="input" placeholder="e.g. A-01" />
+        </label>
+        <label class="field">
+          <span>Notes</span>
+          <input type="text" name="notes" class="input" placeholder="Optional usage note" />
+        </label>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn btn-soft" data-close-modal="medicineModal">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="saveMedicineBtn">Save Medicine</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Generic Alternatives Modal -->
+  <dialog id="alternativesModal" class="modal no-print">
+    <div class="modal-box modal-sm">
+      <div class="modal-head">
+        <h3>Same Generic / Salt Substitutes</h3>
+        <button type="button" class="icon-close" data-close-modal="alternativesModal" aria-label="Close">&times;</button>
+      </div>
+      <div id="alternativesBody" class="alt-body"></div>
+      <div class="modal-foot">
+        <button type="button" class="btn btn-soft" data-close-modal="alternativesModal">Close</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Printable Receipt / Invoice Modal -->
+  <dialog id="receiptModal" class="modal modal-receipt">
+    <div class="modal-box receipt-box">
+      <div class="modal-head no-print">
+        <h3>Medical Bill Receipt</h3>
+        <div class="receipt-head-actions">
+          <button type="button" class="btn btn-green btn-sm" id="printReceiptBtn">Print / Save PDF</button>
+          <button type="button" class="icon-close" data-close-modal="receiptModal" aria-label="Close">&times;</button>
+        </div>
+      </div>
+      <div id="receiptContent" class="receipt-sheet"></div>
+    </div>
+  </dialog>
+
+  <!-- Toast Notification Host -->
+  <div id="toastHost" class="toast-host no-print" aria-live="polite"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
