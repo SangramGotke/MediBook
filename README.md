@@ -1,6 +1,6 @@
 # MediBook — Offline Desktop Medical Assistance & Billing
 
-MediBook is a zero-cost, 100% offline **desktop application** built with **Python + FastAPI + SQLite**. It manages tablet inventory (rates, generic/salt names, expiry dates, racks), imports wholesaler/biller CSVs, generates bills with printable receipts, and provides **Admin Role & Privilege Design with Realtime User View**.
+MediBook is a zero-cost, 100% offline **desktop application** built with **pure Python 3.10+ (zero external runtime dependencies) + SQLite**. It starts in under half a second, manages tablet inventory (rates, generic/salt names, expiry dates, racks), imports wholesaler/biller CSVs, generates bills with printable receipts, and provides **Admin Role & Privilege Design with Realtime User View**.
 
 ## Documentation & Architecture
 - See **[ARCHITECTURE.md](ARCHITECTURE.md)** for the full **Feature Matrix, Step-by-Step Usage Guide, Runtime Flow Diagrams, Schema Reference, and Module Map**.

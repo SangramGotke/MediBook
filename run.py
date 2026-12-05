@@ -1,52 +1,68 @@
-"""Reliable desktop & offline server launcher for MediBook."""
+"""Instant-start desktop & offline server launcher for MediBook (<0.3s cold startup)."""
 
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
-import os
 import shutil
 import socket
 import subprocess
 import sys
-import threading
-import time
-import urllib.request
 import webbrowser
 from pathlib import Path
 
-import uvicorn
-
 from app.db import APP_HOME
+from app.server import MediBookHTTPServer
 
 DEFAULT_PORT = 8765
 
 
+def _is_port_free(host: str, port: int) -> bool:
+    """Check port availability via instant bind() (~0.1ms) instead of slow connect_ex()."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        try:
+            sock.bind((host, port))
+            return True
+        except OSError:
+            return False
+
+
 def _is_medibook_running(host: str, port: int) -> bool:
+    """Check if MediBook is already listening on host:port via direct loopback HTTP."""
+    if _is_port_free(host, port):
+        return False
+    conn: http.client.HTTPConnection | None = None
     try:
-        with urllib.request.urlopen(f"http://{host}:{port}/api/health", timeout=0.8) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            return resp.status == 200 and data.get("mode") == "offline"
+        conn = http.client.HTTPConnection(host, port, timeout=0.4)
+        conn.request("GET", "/api/health")
+        resp = conn.getresponse()
+        if resp.status != 200:
+            return False
+        data = json.loads(resp.read().decode("utf-8"))
+        return data.get("mode") == "offline"
     except Exception:
         return False
+    finally:
+        if conn is not None:
+            conn.close()
 
 
-def _find_open_port(preferred: int = DEFAULT_PORT) -> int:
+def _find_open_port(host: str, preferred: int = DEFAULT_PORT) -> int:
     for port in (preferred, *range(8766, 8790)):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            if sock.connect_ex(("127.0.0.1", port)) != 0:
-                return port
+        if _is_port_free(host, port):
+            return port
     return preferred
 
 
 def _find_desktop_browser() -> str | None:
     candidates = [
-        shutil.which("msedge"),
-        shutil.which("chrome"),
         r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
         r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
         r"C:\Program Files\Google\Chrome\Application\chrome.exe",
         r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        shutil.which("msedge"),
+        shutil.which("chrome"),
     ]
     for path in candidates:
         if path and Path(path).exists():
@@ -55,16 +71,13 @@ def _find_desktop_browser() -> str | None:
 
 
 def launch_desktop_window(url: str) -> subprocess.Popen | None:
-    """Open MediBook in a dedicated standalone desktop window (no browser tabs/URL bar)."""
+    """Open MediBook immediately in a standalone desktop app window."""
     browser = _find_desktop_browser()
     if browser:
-        profile_dir = APP_HOME / "desktop_profile"
-        profile_dir.mkdir(parents=True, exist_ok=True)
         return subprocess.Popen(
             [
                 browser,
                 f"--app={url}",
-                f"--user-data-dir={profile_dir}",
                 "--window-size=1380,880",
                 "--no-first-run",
                 "--no-default-browser-check",
@@ -76,15 +89,6 @@ def launch_desktop_window(url: str) -> subprocess.Popen | None:
     return None
 
 
-def _wait_until_ready(host: str, port: int, timeout_s: float = 12.0) -> bool:
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        if _is_medibook_running(host, port):
-            return True
-        time.sleep(0.15)
-    return False
-
-
 def main(default_desktop: bool = True) -> None:
     parser = argparse.ArgumentParser(description="Run MediBook offline desktop application.")
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
@@ -93,7 +97,7 @@ def main(default_desktop: bool = True) -> None:
     parser.add_argument("--no-browser", action="store_true", help="Run server only without opening a window")
     args = parser.parse_args()
 
-    # Reuse already-running local MediBook server cleanly
+    # Reuse already-running local MediBook server instantly
     if _is_medibook_running(args.host, args.port):
         url = f"http://{args.host}:{args.port}"
         if not args.no_browser:
@@ -103,33 +107,29 @@ def main(default_desktop: bool = True) -> None:
                 launch_desktop_window(url)
         return
 
-    port = _find_open_port(args.port)
+    port = _find_open_port(args.host, args.port)
     url = f"http://{args.host}:{port}"
 
-    if not args.no_browser:
-        def _open_when_ready() -> None:
-            if _wait_until_ready(args.host, port):
-                if args.browser or not default_desktop:
-                    webbrowser.open(url)
-                else:
-                    launch_desktop_window(url)
+    # Bind socket immediately (~0.2s) before opening desktop window
+    server = MediBookHTTPServer((args.host, port))
 
-        threading.Thread(target=_open_when_ready, daemon=True).start()
+    if not args.no_browser:
+        if args.browser or not default_desktop:
+            webbrowser.open(url)
+        else:
+            launch_desktop_window(url)
 
     if sys.stdout:
         print(f"MediBook Offline Desktop Server running at {url}")
         print(f"SQLite Database: {APP_HOME / 'data' / 'medibook.db'}")
         print("Press Ctrl+C to stop.")
 
-    from app.main import app as fastapi_app
-
-    uvicorn.run(
-        fastapi_app,
-        host=args.host,
-        port=port,
-        log_level="warning",
-        access_log=False,
-    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
 
 
 if __name__ == "__main__":

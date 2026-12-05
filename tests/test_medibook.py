@@ -1,18 +1,97 @@
-"""Automated tests for MediBook offline desktop assistant, RBAC, and billing."""
+"""Automated tests for MediBook pure-stdlib server, RBAC, CSV import, and billing."""
 
 from __future__ import annotations
 
+import http.client
+import json
 import os
 import tempfile
+import threading
 import unittest
 from datetime import date, timedelta
+from http.cookies import SimpleCookie
 from pathlib import Path
-
-from fastapi.testclient import TestClient
+from typing import Any
+from urllib.parse import urlencode
 
 from app.db import init_db
-from app.main import app
+from app.server import MediBookHTTPServer
 from app.services import parse_expiry_date
+
+
+class SimpleClient:
+    """Lightweight stdlib HTTP client with cookie jar for testing MediBookHTTPServer."""
+
+    def __init__(self, host: str, port: int) -> None:
+        self.host = host
+        self.port = port
+        self.cookies: dict[str, str] = {}
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        json_body: Any = None,
+        params: dict[str, Any] | None = None,
+        raw_body: bytes | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, Any]:
+        if params:
+            path = f"{path}?{urlencode(params)}"
+        req_headers = dict(headers or {})
+        if self.cookies:
+            req_headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in self.cookies.items())
+
+        body_bytes: bytes | None = raw_body
+        if json_body is not None:
+            body_bytes = json.dumps(json_body).encode("utf-8")
+            req_headers["Content-Type"] = "application/json"
+
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=10)
+        conn.request(method, path, body=body_bytes, headers=req_headers)
+        resp = conn.getresponse()
+        raw = resp.read()
+        for hdr_name, hdr_val in resp.getheaders():
+            if hdr_name.lower() == "set-cookie":
+                c = SimpleCookie()
+                c.load(hdr_val)
+                for k, morsel in c.items():
+                    if morsel.value == "":
+                        self.cookies.pop(k, None)
+                    else:
+                        self.cookies[k] = morsel.value
+        conn.close()
+
+        ctype = resp.getheader("Content-Type") or ""
+        if "application/json" in ctype and raw:
+            return resp.status, json.loads(raw.decode("utf-8"))
+        return resp.status, raw.decode("utf-8", errors="replace")
+
+    def get(self, path: str, params: dict[str, Any] | None = None) -> tuple[int, Any]:
+        return self.request("GET", path, params=params)
+
+    def post(self, path: str, json_body: Any = None) -> tuple[int, Any]:
+        return self.request("POST", path, json_body=json_body)
+
+    def put(self, path: str, json_body: Any = None) -> tuple[int, Any]:
+        return self.request("PUT", path, json_body=json_body)
+
+    def delete(self, path: str) -> tuple[int, Any]:
+        return self.request("DELETE", path)
+
+    def upload_csv(self, path: str, filename: str, content: bytes) -> tuple[int, Any]:
+        boundary = "----MediBookTestBoundary7MA4YWxkTrZu0gW"
+        body = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+            f"Content-Type: text/csv\r\n\r\n"
+        ).encode("utf-8") + content + f"\r\n--{boundary}--\r\n".encode("utf-8")
+        return self.request(
+            "POST",
+            path,
+            raw_body=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        )
 
 
 class MediBookTests(unittest.TestCase):
@@ -21,20 +100,28 @@ class MediBookTests(unittest.TestCase):
         self.db_path = Path(self._tmp.name) / "test_medibook.db"
         os.environ["MEDIBOOK_DB_PATH"] = str(self.db_path)
         init_db(self.db_path)
-        self.admin_client = TestClient(app)
 
-        # Verify first-run setup flow
-        st = self.admin_client.get("/api/auth/status").json()
+        self.server = MediBookHTTPServer(("127.0.0.1", 0))
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+        self.admin_client = SimpleClient("127.0.0.1", self.port)
+
+        code, st = self.admin_client.get("/api/auth/status")
+        self.assertEqual(code, 200)
         self.assertTrue(st["needs_setup"])
-        setup_res = self.admin_client.post("/api/auth/setup", json={
+        code, setup_res = self.admin_client.post("/api/auth/setup", {
             "full_name": "Store Admin",
             "username": "admin",
             "password": "admin123",
         })
-        self.assertEqual(setup_res.status_code, 201)
-        self.admin_token = setup_res.json()["token"]
+        self.assertEqual(code, 201)
+        self.admin_token = setup_res["token"]
 
     def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
         os.environ.pop("MEDIBOOK_DB_PATH", None)
         self._tmp.cleanup()
 
@@ -47,76 +134,67 @@ class MediBookTests(unittest.TestCase):
             parse_expiry_date("not-a-date")
 
     def test_rbac_user_designer_privileges_and_enforcement(self) -> None:
-        # Unauthenticated client blocked
-        anon = TestClient(app)
-        self.assertEqual(anon.get("/api/medicines").status_code, 401)
+        anon = SimpleClient("127.0.0.1", self.port)
+        self.assertEqual(anon.get("/api/medicines")[0], 401)
 
-        # Create a Biller user
-        biller_res = self.admin_client.post("/api/users", json={
+        code, biller_user = self.admin_client.post("/api/users", {
             "full_name": "Priya Cashier",
             "username": "priya",
             "password": "pin9999",
             "role": "biller",
         })
-        self.assertEqual(biller_res.status_code, 201)
-        biller_id = biller_res.json()["id"]
+        self.assertEqual(code, 201)
+        biller_id = biller_user["id"]
 
-        # Sign in as Biller on separate client
-        biller_client = TestClient(app)
-        login = biller_client.post("/api/auth/login", json={
-            "username": "priya",
-            "password": "pin9999",
-        })
-        self.assertEqual(login.status_code, 200)
+        biller_client = SimpleClient("127.0.0.1", self.port)
+        self.assertEqual(
+            biller_client.post("/api/auth/login", {"username": "priya", "password": "pin9999"})[0],
+            200,
+        )
 
-        # Biller cannot add medicines, import CSV, manage users, or update settings
         future_exp = (date.today() + timedelta(days=300)).isoformat()
         self.assertEqual(
-            biller_client.post("/api/medicines", json={
+            biller_client.post("/api/medicines", {
                 "name": "TestMed", "rate": 10, "stock": 5, "expiry_date": future_exp,
-            }).status_code,
+            })[0],
             403,
         )
-        self.assertEqual(biller_client.get("/api/users").status_code, 403)
-        self.assertEqual(
-            biller_client.put("/api/settings", json={"shop_name": "Hacked"}).status_code,
-            403,
-        )
+        self.assertEqual(biller_client.get("/api/users")[0], 403)
+        self.assertEqual(biller_client.put("/api/settings", {"shop_name": "Hacked"})[0], 403)
 
-        # Admin designs custom privilege for Priya: grant can_manage_inventory
-        upd = self.admin_client.put(f"/api/users/{biller_id}", json={
+        # Grant can_manage_inventory dynamically
+        code, upd = self.admin_client.put(f"/api/users/{biller_id}", {
             "role": "biller",
             "permissions": {"can_manage_inventory": True},
         })
-        self.assertEqual(upd.status_code, 200)
-        self.assertTrue(upd.json()["permissions"]["can_manage_inventory"])
+        self.assertEqual(code, 200)
+        self.assertTrue(upd["permissions"]["can_manage_inventory"])
 
-        # Priya immediately gains inventory creation ability
-        med_add = biller_client.post("/api/medicines", json={
-            "name": "Cetirizine 10",
-            "generic_name": "Cetirizine",
-            "rate": 20.0,
-            "stock": 25,
-            "expiry_date": future_exp,
-        })
-        self.assertEqual(med_add.status_code, 201)
+        self.assertEqual(
+            biller_client.post("/api/medicines", {
+                "name": "Cetirizine 10",
+                "generic_name": "Cetirizine",
+                "rate": 20.0,
+                "stock": 25,
+                "expiry_date": future_exp,
+            })[0],
+            201,
+        )
 
-        # Cannot demote or suspend the last active Admin
-        users_payload = self.admin_client.get("/api/users").json()
+        # Last active admin protection
+        _, users_payload = self.admin_client.get("/api/users")
         admin_user = [u for u in users_payload["users"] if u["username"] == "admin"][0]
         self.assertEqual(
-            self.admin_client.put(f"/api/users/{admin_user['id']}", json={"is_active": False}).status_code,
+            self.admin_client.put(f"/api/users/{admin_user['id']}", {"is_active": False})[0],
             400,
         )
 
-        # Suspending Priya revokes her active session immediately
-        susp = self.admin_client.put(f"/api/users/{biller_id}", json={"is_active": False})
-        self.assertEqual(susp.status_code, 200)
-        self.assertEqual(biller_client.get("/api/auth/me").status_code, 401)
+        # Suspending Priya revokes her session immediately
+        self.assertEqual(self.admin_client.put(f"/api/users/{biller_id}", {"is_active": False})[0], 200)
+        self.assertEqual(biller_client.get("/api/auth/me")[0], 401)
 
-        # Audit logs recorded actions
-        logs = self.admin_client.get("/api/users").json()["audit_logs"]
-        actions = {l["action"] for l in logs}
+        _, users_after = self.admin_client.get("/api/users")
+        actions = {l["action"] for l in users_after["audit_logs"]}
         self.assertIn("SETUP_ADMIN", actions)
         self.assertIn("USER_CREATED", actions)
         self.assertIn("USER_UPDATED", actions)
@@ -126,7 +204,7 @@ class MediBookTests(unittest.TestCase):
         soon_exp = (date.today() + timedelta(days=15)).isoformat()
         past_exp = (date.today() - timedelta(days=5)).isoformat()
 
-        r1 = self.admin_client.post("/api/medicines", json={
+        c1, m1 = self.admin_client.post("/api/medicines", {
             "name": "Dolo 650",
             "generic_name": "Paracetamol 650mg",
             "rate": 32.0,
@@ -134,148 +212,141 @@ class MediBookTests(unittest.TestCase):
             "expiry_date": future_exp,
             "rack_location": "A-01",
         })
-        self.assertEqual(r1.status_code, 201)
-        m1 = r1.json()
+        self.assertEqual(c1, 201)
         self.assertEqual(m1["expiry_status"], "valid")
 
-        r2 = self.admin_client.post("/api/medicines", json={
+        c2, m2 = self.admin_client.post("/api/medicines", {
             "name": "Crocin 650",
             "generic_name": "Paracetamol 650mg",
             "rate": 28.0,
             "stock": 20,
             "expiry_date": soon_exp,
         })
-        self.assertEqual(r2.status_code, 201)
-        self.assertEqual(r2.json()["expiry_status"], "expiring_soon")
+        self.assertEqual(c2, 201)
+        self.assertEqual(m2["expiry_status"], "expiring_soon")
 
-        r3 = self.admin_client.post("/api/medicines", json={
+        c3, m3 = self.admin_client.post("/api/medicines", {
             "name": "Old Med",
             "generic_name": "Ascorbic Acid",
             "rate": 10.0,
             "stock": 5,
             "expiry_date": past_exp,
         })
-        self.assertEqual(r3.status_code, 201)
-        self.assertEqual(r3.json()["expiry_status"], "expired")
+        self.assertEqual(c3, 201)
+        self.assertEqual(m3["expiry_status"], "expired")
 
-        search = self.admin_client.get("/api/medicines", params={"search": "Paracetamol"})
-        self.assertEqual(search.status_code, 200)
-        self.assertEqual(search.json()["total"], 2)
+        sc, search = self.admin_client.get("/api/medicines", params={"search": "Paracetamol"})
+        self.assertEqual(sc, 200)
+        self.assertEqual(search["total"], 2)
 
-        alts = self.admin_client.get(f"/api/medicines/{m1['id']}/alternatives")
-        self.assertEqual(alts.status_code, 200)
-        self.assertEqual(len(alts.json()["alternatives"]), 1)
-        self.assertEqual(alts.json()["alternatives"][0]["name"], "Crocin 650")
+        ac, alts = self.admin_client.get(f"/api/medicines/{m1['id']}/alternatives")
+        self.assertEqual(ac, 200)
+        self.assertEqual(len(alts["alternatives"]), 1)
+        self.assertEqual(alts["alternatives"][0]["name"], "Crocin 650")
 
-        upd = self.admin_client.put(f"/api/medicines/{m1['id']}", json={"rate": 34.5})
-        self.assertEqual(upd.status_code, 200)
-        self.assertEqual(upd.json()["rate"], 34.5)
+        uc, upd = self.admin_client.put(f"/api/medicines/{m1['id']}", {"rate": 34.5})
+        self.assertEqual(uc, 200)
+        self.assertEqual(upd["rate"], 34.5)
 
-        dlt = self.admin_client.delete(f"/api/medicines/{r3.json()['id']}")
-        self.assertEqual(dlt.status_code, 200)
+        dc, _ = self.admin_client.delete(f"/api/medicines/{m3['id']}")
+        self.assertEqual(dc, 200)
 
     def test_csv_biller_import_and_upsert(self) -> None:
         sample_csv = Path(__file__).resolve().parent.parent / "sample_biller_import.csv"
         csv_bytes = sample_csv.read_bytes()
 
-        prev = self.admin_client.post(
-            "/api/medicines/import/preview",
-            files={"file": ("sample.csv", csv_bytes, "text/csv")},
-        )
-        self.assertEqual(prev.status_code, 200)
-        pdata = prev.json()
+        code, pdata = self.admin_client.upload_csv("/api/medicines/import/preview", "sample.csv", csv_bytes)
+        self.assertEqual(code, 200)
         self.assertEqual(pdata["valid_count"], 8)
         self.assertEqual(pdata["error_count"], 0)
 
-        commit = self.admin_client.post(
+        c1, res1 = self.admin_client.post(
             "/api/medicines/import/commit",
-            json={"rows": pdata["valid_rows"], "mode": "upsert_add"},
+            {"rows": pdata["valid_rows"], "mode": "upsert_add"},
         )
-        self.assertEqual(commit.status_code, 200)
-        self.assertEqual(commit.json()["inserted"], 8)
+        self.assertEqual(c1, 200)
+        self.assertEqual(res1["inserted"], 8)
 
-        commit2 = self.admin_client.post(
+        c2, res2 = self.admin_client.post(
             "/api/medicines/import/commit",
-            json={"rows": pdata["valid_rows"][:1], "mode": "upsert_add"},
+            {"rows": pdata["valid_rows"][:1], "mode": "upsert_add"},
         )
-        self.assertEqual(commit2.status_code, 200)
-        self.assertEqual(commit2.json()["updated"], 1)
+        self.assertEqual(c2, 200)
+        self.assertEqual(res2["updated"], 1)
 
-        dolo = self.admin_client.get("/api/medicines", params={"search": "Dolo 650"}).json()["items"][0]
-        self.assertEqual(dolo["stock"], 240)
+        _, dolo_list = self.admin_client.get("/api/medicines", params={"search": "Dolo 650"})
+        self.assertEqual(dolo_list["items"][0]["stock"], 240)
 
     def test_billing_deducts_stock_blocks_expired_and_void_restores(self) -> None:
         future_exp = (date.today() + timedelta(days=200)).isoformat()
         past_exp = (date.today() - timedelta(days=2)).isoformat()
 
-        valid_med = self.admin_client.post("/api/medicines", json={
+        _, valid_med = self.admin_client.post("/api/medicines", {
             "name": "Pan-D",
             "generic_name": "Pantoprazole",
             "rate": 100.0,
             "gst_percent": 12.0,
             "stock": 10,
             "expiry_date": future_exp,
-        }).json()
-
-        expired_med = self.admin_client.post("/api/medicines", json={
+        })
+        _, expired_med = self.admin_client.post("/api/medicines", {
             "name": "ExpiredTab",
             "generic_name": "None",
             "rate": 50.0,
             "stock": 10,
             "expiry_date": past_exp,
-        }).json()
+        })
 
-        bad_bill = self.admin_client.post("/api/bills", json={
+        c_exp, bad_bill = self.admin_client.post("/api/bills", {
             "items": [{"medicine_id": expired_med["id"], "qty": 1}],
         })
-        self.assertEqual(bad_bill.status_code, 400)
-        self.assertIn("expired", bad_bill.json()["detail"].lower())
+        self.assertEqual(c_exp, 400)
+        self.assertIn("expired", bad_bill["detail"].lower())
 
-        over_bill = self.admin_client.post("/api/bills", json={
+        c_over, _ = self.admin_client.post("/api/bills", {
             "items": [{"medicine_id": valid_med["id"], "qty": 99}],
         })
-        self.assertEqual(over_bill.status_code, 400)
+        self.assertEqual(c_over, 400)
 
-        bill_res = self.admin_client.post("/api/bills", json={
+        c_ok, bill = self.admin_client.post("/api/bills", {
             "customer_name": "Rohan Sharma",
             "payment_mode": "UPI",
             "discount_percent": 10,
             "tax_inclusive": True,
             "items": [{"medicine_id": valid_med["id"], "qty": 3}],
         })
-        self.assertEqual(bill_res.status_code, 201)
-        bill = bill_res.json()
+        self.assertEqual(c_ok, 201)
         self.assertEqual(bill["subtotal"], 300.0)
         self.assertEqual(bill["discount_amount"], 30.0)
         self.assertEqual(bill["total_amount"], 270.0)
         self.assertEqual(bill["created_by_username"], "admin")
 
-        after_med = self.admin_client.get("/api/medicines", params={"search": "Pan-D"}).json()["items"][0]
-        self.assertEqual(after_med["stock"], 7)
+        _, after_med = self.admin_client.get("/api/medicines", params={"search": "Pan-D"})
+        self.assertEqual(after_med["items"][0]["stock"], 7)
 
-        void_res = self.admin_client.post(f"/api/bills/{bill['id']}/void")
-        self.assertEqual(void_res.status_code, 200)
-        self.assertEqual(void_res.json()["status"], "VOID")
-        restored_med = self.admin_client.get("/api/medicines", params={"search": "Pan-D"}).json()["items"][0]
-        self.assertEqual(restored_med["stock"], 10)
+        vc, voided = self.admin_client.post(f"/api/bills/{bill['id']}/void")
+        self.assertEqual(vc, 200)
+        self.assertEqual(voided["status"], "VOID")
+        _, restored_med = self.admin_client.get("/api/medicines", params={"search": "Pan-D"})
+        self.assertEqual(restored_med["items"][0]["stock"], 10)
 
     def test_dashboard_and_csv_endpoints(self) -> None:
         self.admin_client.post("/api/medicines/seed")
-        dash = self.admin_client.get("/api/dashboard")
-        self.assertEqual(dash.status_code, 200)
-        self.assertGreaterEqual(dash.json()["inventory"]["total_medicines"], 14)
+        dc, dash = self.admin_client.get("/api/dashboard")
+        self.assertEqual(dc, 200)
+        self.assertGreaterEqual(dash["inventory"]["total_medicines"], 14)
 
-        tpl = self.admin_client.get("/api/medicines/csv-template")
-        self.assertEqual(tpl.status_code, 200)
-        self.assertIn("Dolo 650", tpl.text)
+        tc, tpl = self.admin_client.get("/api/medicines/csv-template")
+        self.assertEqual(tc, 200)
+        self.assertIn("Dolo 650", tpl)
 
-        exp = self.admin_client.get("/api/medicines/export/csv")
-        self.assertEqual(exp.status_code, 200)
-        self.assertIn("Paracetamol 650mg", exp.text)
+        ec, exp = self.admin_client.get("/api/medicines/export/csv")
+        self.assertEqual(ec, 200)
+        self.assertIn("Paracetamol 650mg", exp)
 
-        ui = self.admin_client.get("/")
-        self.assertEqual(ui.status_code, 200)
-        self.assertIn("MediBook", ui.text)
+        uc, ui = self.admin_client.get("/")
+        self.assertEqual(uc, 200)
+        self.assertIn("MediBook", ui)
 
 
 if __name__ == "__main__":

@@ -1,55 +1,44 @@
-"""Lightweight in-memory Server-Sent Events (SSE) bus for offline realtime updates."""
+"""Lightweight thread-safe Server-Sent Events (SSE) bus for offline realtime updates."""
 
 from __future__ import annotations
 
-import asyncio
 import json
+import queue
+import threading
 from typing import Any
 
 
 class EventBus:
-    """Broadcasts JSON events to connected UI clients without external brokers."""
+    """Broadcasts JSON events to connected UI clients using pure stdlib."""
 
     def __init__(self) -> None:
-        self._subscribers: set[asyncio.Queue[str]] = set()
-        self._loop: asyncio.AbstractEventLoop | None = None
+        self._lock = threading.Lock()
+        self._subscribers: set[queue.Queue[str]] = set()
 
-    def set_loop(self, loop: asyncio.AbstractEventLoop) -> None:
-        self._loop = loop
+    def subscribe(self) -> queue.Queue[str]:
+        q: queue.Queue[str] = queue.Queue(maxsize=64)
+        with self._lock:
+            self._subscribers.add(q)
+        return q
 
-    def subscribe(self) -> asyncio.Queue[str]:
-        queue: asyncio.Queue[str] = asyncio.Queue(maxsize=64)
-        self._subscribers.add(queue)
-        return queue
-
-    def unsubscribe(self, queue: asyncio.Queue[str]) -> None:
-        self._subscribers.discard(queue)
+    def unsubscribe(self, q: queue.Queue[str]) -> None:
+        with self._lock:
+            self._subscribers.discard(q)
 
     def publish(self, event_type: str, payload: dict[str, Any] | None = None) -> None:
         message = f"event: {event_type}\ndata: {json.dumps(payload or {})}\n\n"
-        dead: list[asyncio.Queue[str]] = []
-        for q in list(self._subscribers):
+        with self._lock:
+            subs = list(self._subscribers)
+        for q in subs:
+            if q.full():
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    pass
             try:
-                if self._loop and self._loop.is_running():
-                    self._loop.call_soon_threadsafe(self._put_nowait, q, message)
-                else:
-                    self._put_nowait(q, message)
-            except Exception:
-                dead.append(q)
-        for q in dead:
-            self._subscribers.discard(q)
-
-    @staticmethod
-    def _put_nowait(queue: asyncio.Queue[str], message: str) -> None:
-        if queue.full():
-            try:
-                queue.get_nowait()
-            except asyncio.QueueEmpty:
+                q.put_nowait(message)
+            except queue.Full:
                 pass
-        try:
-            queue.put_nowait(message)
-        except asyncio.QueueFull:
-            pass
 
 
 event_bus = EventBus()

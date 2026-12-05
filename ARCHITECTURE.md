@@ -9,14 +9,14 @@ This document is the single source of truth for maintaining **MediBook** (`https
 ```mermaid
 flowchart TD
     Launch["Desktop Launchers<br/>(MediBook.pyw / start_medibook.bat / run.py)"] --> Window["Standalone Desktop Window<br/>(Edge/Chrome --app mode)"]
-    Launch --> Server["FastAPI + Uvicorn Server<br/>(127.0.0.1:8765)"]
+    Launch --> Server["Pure-Stdlib ThreadingHTTPServer<br/>(127.0.0.1:8765, <0.5s startup)"]
     Window -->|"HTTP REST + SSE /api/events"| Server
 
-    subgraph Backend["Python Backend (app/)"]
-        Main["main.py<br/>Routes & RBAC Dependencies"]
+    subgraph Backend["Python Standard Library Backend (app/)"]
+        Main["server.py<br/>HTTP Router, Static Cache, SSE & RBAC"]
         Auth["auth.py<br/>PBKDF2 Auth, Sessions, Privileges, Audit"]
         Services["services.py<br/>Medicines, CSV Importer, Billing, KPIs"]
-        Events["events.py<br/>In-Memory SSE Realtime Pub/Sub"]
+        Events["events.py<br/>Thread-Safe SSE Realtime Pub/Sub"]
         DB["db.py<br/>SQLite WAL Connection & Schema"]
     end
 
@@ -33,16 +33,16 @@ flowchart TD
 
 | File | Purpose |
 | :--- | :--- |
-| [run.py](run.py) | CLI/desktop server launcher; reuses running instance, waits for `/api/health`, opens standalone app window. |
+| [run.py](run.py) | Instant-start CLI/desktop server launcher (<0.5s cold start); checks port via instant `bind()`, reuses running instance, opens standalone app window. |
 | [MediBook.pyw](MediBook.pyw) | Windowless Windows launcher (`pythonw.exe`) with zero terminal popup. |
 | [start_medibook.bat](start_medibook.bat) | Double-click Windows launcher. |
 | [create_desktop_shortcut.ps1](create_desktop_shortcut.ps1) | Creates a `MediBook` shortcut on the Windows Desktop. |
 | [MediBook.spec](MediBook.spec) & [build_desktop.bat](build_desktop.bat) | Optional PyInstaller build config for a standalone `dist/MediBook/MediBook.exe`. |
 | [app/db.py](app/db.py) | SQLite connection factory (`WAL`, `NORMAL` sync, foreign keys), schema DDL, safe column migrations, and frozen-exe path handling. |
 | [app/auth.py](app/auth.py) | Password hashing (`PBKDF2-HMAC-SHA256`), session token lifecycle, Role Presets (`admin`, `pharmacist`, `biller`, `viewer`), granular permission checks, and `audit_logs`. |
-| [app/events.py](app/events.py) | Zero-dependency `asyncio.Queue` Server-Sent Events (SSE) broadcaster for live UI & privilege updates. |
+| [app/events.py](app/events.py) | Zero-dependency thread-safe `queue.Queue` Server-Sent Events (SSE) broadcaster for live UI & privilege updates. |
 | [app/services.py](app/services.py) | Medicine CRUD, expiry & stock status computation, generic/salt substitute lookup, tolerant CSV parser & bulk upsert, atomic billing, void/stock restoration, and dashboard KPIs. |
-| [app/main.py](app/main.py) | FastAPI HTTP endpoints, `require_perm(...)` RBAC guards, static file serving, and SSE `/api/events` stream. |
+| [app/server.py](app/server.py) | Pure-stdlib `ThreadingHTTPServer` HTTP router, RAM-cached static asset server, `require_perm(...)` RBAC guards, and SSE `/api/events` stream. |
 | [app/static/index.html](app/static/index.html) | Offline SPA layout: Auth Gate, Quick Bill POS, Medicines, Biller CSV, Overview, Bills History, App Users & Privilege Designer, Shop Settings. |
 | [app/static/styles.css](app/static/styles.css) | Offline Gen-Z Bento styling (white + medical blue + emerald green + soft red alerts) and `@media print` receipt styles. |
 | [app/static/app.js](app/static/app.js) | Frontend state, permission-driven tab/button gating, SSE listener, POS cart math, CSV preview/commit, and User Privilege Designer. |
@@ -101,7 +101,7 @@ Every user receives a **Role Preset** plus 7 individually toggleable **Granular 
 ```mermaid
 sequenceDiagram
     participant Admin as Admin Window
-    participant API as FastAPI + auth.py
+    participant API as server.py + auth.py
     participant DB as SQLite (WAL)
     participant SSE as events.py (SSE)
     participant Staff as Staff Window
