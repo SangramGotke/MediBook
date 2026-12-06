@@ -16,8 +16,11 @@ const state = {
   },
   posFilter: "sellable",
   posMedicines: [],
+  posHighlightIdx: 0,
+  paymentMode: "CASH",
+  customers: [],
+  cart: [], // [{ medicine_id, name, generic_name, batch_no, expiry_date, expiry_status, days_to_expiry, stock_status, min_stock, rate_paise, gst_percent, max_stock, qty }]
   invMedicines: [],
-  cart: [],
   csvPreviewRows: [],
   usersData: {
     users: [],
@@ -28,12 +31,23 @@ const state = {
   selectedUserId: null,
 };
 
+const TAB_TITLES = {
+  home: ["Shop Home", "Daily collection, pending Udhaar, stock/expiry alerts & 1-click database backup"],
+  billing: ["Billing Counter", "Keyboard: / or F2 search · ↑↓ + Enter add · Ctrl+Enter Save & Print"],
+  udhaar: ["Udhaar Ledger", "Track customer credit balances and collect payments in 1 click"],
+  medicines: ["Medicines Inventory", "Maintain rates, generic salts, stock levels, and expiry dates"],
+  csv: ["Biller CSV Import", "Upload distributor/biller CSV files with automatic column & date parsing"],
+  history: ["Bills History", "Search past invoices, reprint receipts, or void bills"],
+  users: ["App Users & Privileges", "Design staff roles, toggle granular permissions, and watch live activity"],
+  settings: ["Shop Settings", "Update store details shown on printed receipts and configure alerts"],
+};
+
 const PERM_LABELS = {
-  can_bill: "Quick Bill",
+  can_bill: "Billing & Udhaar",
   can_manage_inventory: "Edit Inventory",
   can_import_csv: "CSV Import",
   can_void_bills: "Void Bills",
-  can_view_reports: "Reports & History",
+  can_view_reports: "Home & Reports",
   can_manage_settings: "Shop Settings",
   can_manage_users: "Admin Users",
 };
@@ -49,9 +63,24 @@ function escapeHtml(val) {
     .replace(/'/g, "&#39;");
 }
 
+function toPaise(amount) {
+  const n = Number(amount);
+  if (!Number.isFinite(n) || n < 0) return 0;
+  return Math.round(n * 100);
+}
+
+function fromPaise(paise) {
+  return (Number(paise || 0) / 100).toFixed(2);
+}
+
 function currency(amount) {
   const sym = state.settings.currency_symbol || "₹";
   return `${sym}${Number(amount || 0).toFixed(2)}`;
+}
+
+function currencyPaise(paise) {
+  const sym = state.settings.currency_symbol || "₹";
+  return `${sym}${fromPaise(paise)}`;
 }
 
 function showToast(message, type = "info") {
@@ -82,7 +111,7 @@ async function apiFetch(url, options = {}) {
   return data;
 }
 
-function debounce(fn, delayMs = 150) {
+function debounce(fn, delayMs = 130) {
   let timer = null;
   return (...args) => {
     clearTimeout(timer);
@@ -106,19 +135,21 @@ function expiryBadgeHtml(item) {
     return `<span class="badge badge-red">Expired (${escapeHtml(item.expiry_date)})</span>`;
   }
   if (item.expiry_status === "expiring_soon") {
-    return `<span class="badge badge-amber">Exp in ${item.days_to_expiry}d (${escapeHtml(item.expiry_date)})</span>`;
+    return `<span class="badge badge-amber">Near Exp ${item.days_to_expiry}d</span>`;
   }
   return `<span class="badge badge-green">Exp ${escapeHtml(item.expiry_date)}</span>`;
 }
 
 function stockBadgeHtml(item) {
-  if (item.stock <= 0) {
+  const stock = item.stock ?? item.max_stock ?? 0;
+  const minStock = item.min_stock ?? 10;
+  if (stock <= 0) {
     return `<span class="badge badge-red">Out of Stock</span>`;
   }
-  if (item.stock <= item.min_stock) {
-    return `<span class="badge badge-amber">Low: ${item.stock}</span>`;
+  if (stock <= minStock) {
+    return `<span class="badge badge-amber">Low Stock: ${stock}</span>`;
   }
-  return `<span class="badge badge-blue">Stock: ${item.stock}</span>`;
+  return `<span class="badge badge-blue">Stock: ${stock}</span>`;
 }
 
 /* ---------------- Auth & RBAC ---------------- */
@@ -143,15 +174,16 @@ async function enterAuthenticatedApp(user) {
   applyPermissionsToUi();
   await loadSettings();
   connectEventStream();
+  loadCustomerSuggestions();
+  refreshUdhaarBadge();
 
-  const firstPermittedTab = getFirstPermittedTab();
-  switchTab(firstPermittedTab);
+  switchTab(getFirstPermittedTab());
 }
 
 function getFirstPermittedTab() {
-  const order = ["billing", "medicines", "overview", "history", "csv", "users", "settings"];
+  const order = ["home", "billing", "udhaar", "medicines", "history", "csv", "users", "settings"];
   for (const tab of order) {
-    const btn = document.querySelector(`.nav-pill[data-tab="${tab}"]`);
+    const btn = document.querySelector(`.rail-btn[data-tab="${tab}"]`);
     if (btn && !btn.classList.contains("hidden")) return tab;
   }
   return "medicines";
@@ -175,8 +207,7 @@ function applyPermissionsToUi() {
   }`;
 
   document.querySelectorAll("[data-perm]").forEach((el) => {
-    const ok = hasPerm(el.dataset.perm);
-    el.classList.toggle("hidden", !ok);
+    el.classList.toggle("hidden", !hasPerm(el.dataset.perm));
   });
 
   document.querySelectorAll("[data-perm-any]").forEach((el) => {
@@ -184,8 +215,7 @@ function applyPermissionsToUi() {
     el.classList.toggle("hidden", !hasAnyPerm(perms));
   });
 
-  // If current active tab became unauthorized in real time, switch cleanly
-  const activeBtn = document.querySelector(`.nav-pill[data-tab="${state.activeTab}"]`);
+  const activeBtn = document.querySelector(`.rail-btn[data-tab="${state.activeTab}"]`);
   if (!activeBtn || activeBtn.classList.contains("hidden")) {
     switchTab(getFirstPermittedTab());
   }
@@ -213,13 +243,20 @@ function connectEventStream() {
   es.addEventListener("inventory_updated", () => {
     if (state.activeTab === "billing") loadPosMedicines();
     if (state.activeTab === "medicines") loadInventory();
-    if (state.activeTab === "overview") loadDashboard();
+    if (state.activeTab === "home") loadDashboard();
   });
 
   es.addEventListener("bills_updated", () => {
     if (state.activeTab === "history") loadBillsHistory();
-    if (state.activeTab === "overview") loadDashboard();
+    if (state.activeTab === "home") loadDashboard();
     if (state.activeTab === "users") loadUsersPage();
+  });
+
+  es.addEventListener("udhaar_updated", () => {
+    refreshUdhaarBadge();
+    loadCustomerSuggestions();
+    if (state.activeTab === "udhaar") loadUdhaarList();
+    if (state.activeTab === "home") loadDashboard();
   });
 
   es.addEventListener("settings_updated", () => {
@@ -235,7 +272,7 @@ function connectEventStream() {
         loadUsersPage();
       }
     } catch {
-      // apiFetch handles 401 session revocation
+      // handled in apiFetch
     }
   });
 }
@@ -249,12 +286,12 @@ function disconnectEventStream() {
 
 /* ---------------- Navigation ---------------- */
 function switchTab(tabName) {
-  const targetBtn = document.querySelector(`.nav-pill[data-tab="${tabName}"]`);
+  const targetBtn = document.querySelector(`.rail-btn[data-tab="${tabName}"]`);
   if (targetBtn && targetBtn.classList.contains("hidden")) {
     return;
   }
   state.activeTab = tabName;
-  document.querySelectorAll(".nav-pill").forEach((btn) => {
+  document.querySelectorAll(".rail-btn").forEach((btn) => {
     const active = btn.dataset.tab === tabName;
     btn.classList.toggle("active", active);
     btn.setAttribute("aria-selected", String(active));
@@ -263,9 +300,17 @@ function switchTab(tabName) {
     panel.classList.toggle("active", panel.id === `tab-${tabName}`);
   });
 
-  if (tabName === "billing" && hasPerm("can_bill")) loadPosMedicines();
+  const [title, sub] = TAB_TITLES[tabName] || ["MediBook", ""];
+  $("pageHeading").textContent = title;
+  $("pageSubheading").textContent = sub;
+
+  if (tabName === "home" && hasPerm("can_view_reports")) loadDashboard();
+  if (tabName === "billing" && hasPerm("can_bill")) {
+    loadPosMedicines();
+    setTimeout(() => $("posSearchInput").focus(), 20);
+  }
+  if (tabName === "udhaar") loadUdhaarList();
   if (tabName === "medicines") loadInventory();
-  if (tabName === "overview" && hasPerm("can_view_reports")) loadDashboard();
   if (tabName === "history") loadBillsHistory();
   if (tabName === "users" && hasPerm("can_manage_users")) loadUsersPage();
   if (tabName === "settings" && hasPerm("can_manage_settings")) fillSettingsForm();
@@ -287,8 +332,7 @@ function fillSettingsForm() {
 
 async function handleSaveSettings(ev) {
   ev.preventDefault();
-  const fd = new FormData(ev.target);
-  const payload = Object.fromEntries(fd.entries());
+  const payload = Object.fromEntries(new FormData(ev.target).entries());
   try {
     state.settings = await apiFetch("/api/settings", {
       method: "PUT",
@@ -304,7 +348,89 @@ async function handleSaveSettings(ev) {
   }
 }
 
-/* ---------------- POS Quick Bill ---------------- */
+/* ---------------- Home Daily Cards & SQLite Backup ---------------- */
+async function loadDashboard() {
+  const data = await apiFetch("/api/dashboard");
+  const inv = data.inventory;
+  const sales = data.sales;
+  const udhaar = data.udhaar;
+
+  $("kpiPendingUdhaar").textContent = currency(udhaar.pending_amount);
+  $("kpiUdhaarCustCount").textContent = `${udhaar.pending_customers} customer(s)`;
+
+  const alertTotal =
+    Number(inv.low_stock_count || 0) +
+    Number(inv.out_of_stock_count || 0) +
+    Number(inv.expiring_soon_count || 0) +
+    Number(inv.expired_count || 0);
+  $("kpiStockExpiryTotal").textContent = alertTotal;
+  $("kpiExpiredBadge").textContent = `${inv.expired_count} expired`;
+  $("kpiStockExpirySub").textContent = `${Number(inv.low_stock_count) + Number(inv.out_of_stock_count)} low/out stock · ${inv.expiring_soon_count} near expiry`;
+
+  $("kpiTodayCollection").textContent = currency(sales.today_collection);
+  $("kpiTodayBills").textContent = `${sales.today_bills} bill(s) today`;
+  $("kpiCollectionBreakdown").textContent = `Cash ${currency(sales.today_cash)} · UPI ${currency(sales.today_upi)}`;
+
+  $("dashExpiryList").innerHTML = data.expiry_alerts.length
+    ? data.expiry_alerts
+        .map(
+          (m) => `
+          <div class="alert-item">
+            <div>
+              <strong>${escapeHtml(m.name)}</strong>
+              <div class="med-cell-sub">${escapeHtml(m.generic_name || "")} · Stock: ${m.stock}</div>
+            </div>
+            ${expiryBadgeHtml(m)}
+          </div>
+        `
+        )
+        .join("")
+    : `<div class="muted">No expired or expiring medicines right now.</div>`;
+
+  $("dashStockList").innerHTML = data.stock_alerts.length
+    ? data.stock_alerts
+        .map(
+          (m) => `
+          <div class="alert-item">
+            <div>
+              <strong>${escapeHtml(m.name)}</strong>
+              <div class="med-cell-sub">Min alert: ${m.min_stock} · Rack: ${escapeHtml(m.rack_location || "—")}</div>
+            </div>
+            ${stockBadgeHtml(m)}
+          </div>
+        `
+        )
+        .join("")
+    : `<div class="muted">All medicines are comfortably stocked.</div>`;
+}
+
+async function saveLocalBackupSnapshot() {
+  try {
+    const res = await apiFetch("/api/backup/local", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    showToast(`Backup saved: ${res.filename}`, "success");
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+/* ---------------- Keyboard-First Billing Counter ---------------- */
+async function loadCustomerSuggestions() {
+  if (!hasAnyPerm(["can_bill", "can_view_reports"])) return;
+  try {
+    const res = await apiFetch("/api/customers");
+    state.customers = res.items || [];
+    $("customerSuggestions").innerHTML = state.customers
+      .map((c) => `<option value="${escapeHtml(c.name)}">${escapeHtml(c.phone || "No phone")}</option>`)
+      .join("");
+  } catch {
+    // ignore
+  }
+}
+
 async function loadPosMedicines() {
   if (!hasPerm("can_bill")) return;
   const q = $("posSearchInput").value.trim();
@@ -312,12 +438,18 @@ async function loadPosMedicines() {
     search: q,
     status: state.posFilter,
     sort: "name",
-    limit: "120",
+    limit: "100",
   });
   const data = await apiFetch(`/api/medicines?${params}`);
   state.posMedicines = data.items;
-  renderPosGrid();
+  state.posHighlightIdx = findFirstSelectableIndex();
+  renderPosResults();
   checkEmptyShelfBanner(data.total, q);
+}
+
+function findFirstSelectableIndex() {
+  const idx = state.posMedicines.findIndex((m) => m.expiry_status !== "expired" && m.stock > 0);
+  return idx >= 0 ? idx : 0;
 }
 
 async function checkEmptyShelfBanner(currentCount, query) {
@@ -330,34 +462,62 @@ async function checkEmptyShelfBanner(currentCount, query) {
   $("emptyBanner").classList.toggle("hidden", all.total > 0);
 }
 
-function renderPosGrid() {
-  const grid = $("posMedGrid");
+function renderPosResults() {
+  const list = $("posSearchResults");
   if (!state.posMedicines.length) {
-    grid.innerHTML = `<div class="muted" style="padding:18px 4px;">No matching medicines found. Try switching to "Show All" or add a medicine.</div>`;
+    list.innerHTML = `<div class="muted" style="padding:10px 4px;">No matching medicines found. Try switching to "Show All" or add a medicine.</div>`;
     return;
   }
 
-  grid.innerHTML = state.posMedicines
-    .map((m) => {
+  list.innerHTML = state.posMedicines
+    .map((m, idx) => {
       const blocked = m.expiry_status === "expired" || m.stock <= 0;
+      const highlighted = idx === state.posHighlightIdx ? "highlighted" : "";
+      const warningBadges = [];
+      if (m.stock <= 0 || m.stock <= m.min_stock) warningBadges.push(stockBadgeHtml(m));
+      else warningBadges.push(`<span class="badge badge-blue">Qty: ${m.stock}</span>`);
+
+      if (m.expiry_status === "expired" || m.expiry_status === "expiring_soon") {
+        warningBadges.push(expiryBadgeHtml(m));
+      } else {
+        warningBadges.push(`<span class="badge badge-gray">Exp ${escapeHtml(m.expiry_date)}</span>`);
+      }
+      if (m.rack_location) {
+        warningBadges.push(`<span class="badge badge-gray">Rack ${escapeHtml(m.rack_location)}</span>`);
+      }
+
       return `
-        <button type="button" class="med-tile ${blocked ? "disabled" : ""}" data-add-cart="${m.id}" ${blocked ? "disabled" : ""}>
-          <div>
-            <div class="med-tile-top">
-              <div class="med-tile-name">${escapeHtml(m.name)}</div>
-              <div class="med-tile-price num">${currency(m.rate)}</div>
-            </div>
-            <div class="med-tile-generic">${escapeHtml(m.generic_name || "Generic not specified")}</div>
+        <button type="button" class="search-result-row ${blocked ? "disabled" : ""} ${highlighted}" data-add-cart="${m.id}" data-idx="${idx}" ${blocked ? "disabled" : ""}>
+          <div class="sr-main">
+            <div class="sr-name">${escapeHtml(m.name)}</div>
+            <div class="sr-sub">${escapeHtml(m.generic_name || "Generic not specified")}</div>
+            <div class="sr-badges">${warningBadges.join("")}</div>
           </div>
-          <div class="med-tile-meta">
-            ${stockBadgeHtml(m)}
-            ${expiryBadgeHtml(m)}
-            ${m.rack_location ? `<span class="badge badge-gray">Rack ${escapeHtml(m.rack_location)}</span>` : ""}
-          </div>
+          <div class="sr-price num">${currencyPaise(m.rate_paise)}</div>
         </button>
       `;
     })
     .join("");
+
+  const activeEl = list.querySelector(".search-result-row.highlighted");
+  if (activeEl) {
+    activeEl.scrollIntoView({ block: "nearest" });
+  }
+}
+
+function moveSearchHighlight(delta) {
+  if (!state.posMedicines.length) return;
+  const total = state.posMedicines.length;
+  let next = state.posHighlightIdx;
+  for (let step = 0; step < total; step++) {
+    next = (next + delta + total) % total;
+    const cand = state.posMedicines[next];
+    if (cand.expiry_status !== "expired" && cand.stock > 0) {
+      state.posHighlightIdx = next;
+      renderPosResults();
+      return;
+    }
+  }
 }
 
 function addToCart(medId) {
@@ -386,26 +546,48 @@ function addToCart(medId) {
       generic_name: med.generic_name,
       batch_no: med.batch_no,
       expiry_date: med.expiry_date,
-      rate: Number(med.rate),
+      expiry_status: med.expiry_status,
+      days_to_expiry: med.days_to_expiry,
+      stock_status: med.stock_status,
+      min_stock: med.min_stock,
+      rate_paise: Number(med.rate_paise || toPaise(med.rate)),
       gst_percent: Number(med.gst_percent || 0),
       max_stock: Number(med.stock),
       qty: 1,
     });
   }
   renderCart();
+
+  // Clear searched text immediately so counter staff can type the next medicine cleanly
+  const searchInput = $("posSearchInput");
+  if (searchInput.value) {
+    searchInput.value = "";
+    loadPosMedicines();
+  }
+  searchInput.focus();
 }
 
-function updateCartQty(medId, nextQty) {
+function updateCartItem(medId, nextQty, nextRatePaise = null) {
   const item = state.cart.find((c) => c.medicine_id === medId);
   if (!item) return;
-  const qty = Number(nextQty);
-  if (!Number.isFinite(qty) || qty <= 0) {
-    state.cart = state.cart.filter((c) => c.medicine_id !== medId);
-  } else if (qty > item.max_stock) {
-    showToast(`Max available stock for ${item.name} is ${item.max_stock}`, "error");
-    item.qty = item.max_stock;
-  } else {
-    item.qty = Math.floor(qty);
+
+  if (nextQty !== null) {
+    const qty = Number(nextQty);
+    if (!Number.isFinite(qty) || qty <= 0) {
+      state.cart = state.cart.filter((c) => c.medicine_id !== medId);
+      renderCart();
+      return;
+    }
+    if (qty > item.max_stock) {
+      showToast(`Max available stock for ${item.name} is ${item.max_stock}`, "error");
+      item.qty = item.max_stock;
+    } else {
+      item.qty = Math.floor(qty);
+    }
+  }
+
+  if (nextRatePaise !== null) {
+    item.rate_paise = Math.max(0, Math.round(nextRatePaise));
   }
   renderCart();
 }
@@ -413,79 +595,114 @@ function updateCartQty(medId, nextQty) {
 function calculateCartTotals() {
   const discountPct = Math.max(0, Math.min(100, Number($("billDiscountPct").value || 0)));
   const taxInclusive = $("billTaxInclusive").checked;
-  const subtotal = state.cart.reduce((acc, it) => acc + it.rate * it.qty, 0);
-  const discountAmt = subtotal * (discountPct / 100);
+  const subtotalPaise = state.cart.reduce((acc, it) => acc + it.rate_paise * it.qty, 0);
+  const discountPaise = Math.round(subtotalPaise * (discountPct / 100));
   const factor = 1 - discountPct / 100;
 
-  let taxAmt = 0;
+  let taxFloat = 0;
   for (const it of state.cart) {
-    const net = it.rate * it.qty * factor;
+    const net = it.rate_paise * it.qty * factor;
     if (it.gst_percent > 0) {
-      taxAmt += taxInclusive
+      taxFloat += taxInclusive
         ? net - net / (1 + it.gst_percent / 100)
         : net * (it.gst_percent / 100);
     }
   }
-  const grandTotal = taxInclusive ? subtotal - discountAmt : subtotal - discountAmt + taxAmt;
-  return { subtotal, discountAmt, taxAmt, grandTotal, taxInclusive, discountPct };
+  const taxPaise = Math.round(taxFloat);
+  const grandTotalPaise = taxInclusive
+    ? Math.max(0, subtotalPaise - discountPaise)
+    : Math.max(0, subtotalPaise - discountPaise + taxPaise);
+
+  return { subtotalPaise, discountPaise, taxPaise, grandTotalPaise, taxInclusive };
 }
 
 function renderCart() {
-  const list = $("cartItemsList");
+  const body = $("cartTableBody");
   const totalUnits = state.cart.reduce((s, i) => s + i.qty, 0);
-  $("cartItemCountLabel").textContent = `${state.cart.length} medicine(s) · ${totalUnits} unit(s)`;
+  $("cartItemCountLabel").textContent = `${state.cart.length} item(s) · ${totalUnits} unit(s)`;
   $("generateBillBtn").disabled = state.cart.length === 0;
 
   if (!state.cart.length) {
-    list.innerHTML = `
-      <div class="cart-empty">
-        <div class="cart-empty-icon">+</div>
-        <p>Tap any valid medicine on the left to add it to the bill.</p>
-      </div>
-    `;
+    body.innerHTML = `<tr><td colspan="6" class="muted" style="text-align:center;padding:22px;">Search above (<kbd>/</kbd> or <kbd>F2</kbd>) and press <kbd>Enter</kbd> or click a medicine to start billing.</td></tr>`;
   } else {
-    list.innerHTML = state.cart
-      .map(
-        (it) => `
-        <div class="cart-row">
-          <div>
-            <div class="cart-row-title">${escapeHtml(it.name)}</div>
-            <div class="cart-row-sub">${currency(it.rate)} each · Avail: ${it.max_stock}</div>
-          </div>
-          <div class="qty-stepper">
-            <button type="button" data-cart-dec="${it.medicine_id}" aria-label="Decrease">-</button>
-            <input type="number" min="1" max="${it.max_stock}" value="${it.qty}" data-cart-input="${it.medicine_id}" />
-            <button type="button" data-cart-inc="${it.medicine_id}" aria-label="Increase">+</button>
-          </div>
-          <div class="cart-row-total num">${currency(it.rate * it.qty)}</div>
-          <button type="button" class="btn btn-ghost btn-sm text-red" data-cart-remove="${it.medicine_id}" title="Remove">&times;</button>
-        </div>
-      `
-      )
+    body.innerHTML = state.cart
+      .map((it, idx) => {
+        const inlineBadges = [];
+        if (it.max_stock <= it.min_stock) {
+          inlineBadges.push(`<span class="badge badge-amber">Low Stock (${it.max_stock})</span>`);
+        }
+        if (it.expiry_status === "expiring_soon") {
+          inlineBadges.push(`<span class="badge badge-amber">Near Exp (${it.days_to_expiry}d)</span>`);
+        }
+        return `
+          <tr>
+            <td class="num muted">${idx + 1}</td>
+            <td>
+              <div class="med-cell-title">${escapeHtml(it.name)}</div>
+              <div class="sr-badges" style="margin-top:2px;">
+                <span class="med-cell-sub">${escapeHtml(it.generic_name || "—")}</span>
+                ${inlineBadges.join("")}
+              </div>
+            </td>
+            <td class="num">
+              <input type="number" class="input inline-num-input" min="1" max="${it.max_stock}" step="1" value="${it.qty}" data-cart-qty="${it.medicine_id}" />
+            </td>
+            <td class="num">
+              <input type="number" class="input inline-num-input" min="0" step="0.01" value="${fromPaise(it.rate_paise)}" data-cart-rate="${it.medicine_id}" />
+            </td>
+            <td class="num"><strong>${currencyPaise(it.rate_paise * it.qty)}</strong></td>
+            <td>
+              <button type="button" class="btn btn-ghost btn-sm text-red" data-cart-remove="${it.medicine_id}" title="Remove">&times;</button>
+            </td>
+          </tr>
+        `;
+      })
       .join("");
   }
 
   const t = calculateCartTotals();
-  $("cartSubtotal").textContent = currency(t.subtotal);
-  $("cartDiscount").textContent = `-${currency(t.discountAmt)}`;
-  $("cartTaxLabel").textContent = t.taxInclusive ? "GST (Included in MRP)" : "GST (Added)";
-  $("cartTax").textContent = currency(t.taxAmt);
-  $("cartGrandTotal").textContent = currency(t.grandTotal);
+  $("cartSubtotal").textContent = currencyPaise(t.subtotalPaise);
+  $("cartDiscount").textContent = `-${currencyPaise(t.discountPaise)}`;
+  $("cartTaxLabel").textContent = t.taxInclusive ? "GST (Incl)" : "GST (+)";
+  $("cartTax").textContent = currencyPaise(t.taxPaise);
+  $("cartGrandTotal").textContent = currencyPaise(t.grandTotalPaise);
+}
+
+function setPaymentMode(mode) {
+  state.paymentMode = mode;
+  document.querySelectorAll("[data-pay-mode]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.payMode === mode);
+  });
+  $("udhaarNameHint").textContent = mode === "UDHAAR" ? "(Required for Udhaar)" : "";
+  if (mode === "UDHAAR" && !$("billCustomerName").value.trim()) {
+    $("billCustomerName").focus();
+  }
 }
 
 async function handleGenerateBill() {
   if (!state.cart.length) return;
+  const custName = $("billCustomerName").value.trim();
+  if (state.paymentMode === "UDHAAR" && (!custName || custName.toLowerCase() === "walk-in customer")) {
+    showToast("Enter customer name for Udhaar credit bill", "error");
+    $("billCustomerName").focus();
+    return;
+  }
+
   const btn = $("generateBillBtn");
   btn.disabled = true;
   try {
     const payload = {
-      customer_name: $("billCustomerName").value.trim() || "Walk-in Customer",
+      customer_name: custName || "Walk-in Customer",
       customer_phone: $("billCustomerPhone").value.trim(),
       doctor_name: $("billDoctorName").value.trim(),
-      payment_mode: $("billPaymentMode").value,
+      payment_mode: state.paymentMode,
       discount_percent: Number($("billDiscountPct").value || 0),
       tax_inclusive: $("billTaxInclusive").checked,
-      items: state.cart.map((it) => ({ medicine_id: it.medicine_id, qty: it.qty })),
+      items: state.cart.map((it) => ({
+        medicine_id: it.medicine_id,
+        qty: it.qty,
+        rate_paise: it.rate_paise,
+      })),
     };
     const bill = await apiFetch("/api/bills", {
       method: "POST",
@@ -498,13 +715,135 @@ async function handleGenerateBill() {
     $("billCustomerPhone").value = "";
     $("billDoctorName").value = "";
     $("billDiscountPct").value = "0";
+    setPaymentMode("CASH");
     renderCart();
     loadPosMedicines();
+    refreshUdhaarBadge();
+    loadCustomerSuggestions();
     openReceiptModal(bill);
-    showToast(`Bill ${bill.bill_no} generated`, "success");
+    showToast(`Bill ${bill.bill_no} saved (${bill.payment_mode})`, "success");
   } catch (err) {
     showToast(err.message, "error");
     btn.disabled = state.cart.length === 0;
+  }
+}
+
+/* ---------------- Udhaar Ledger & 1-Click Payment Collection ---------------- */
+async function refreshUdhaarBadge() {
+  if (!hasAnyPerm(["can_bill", "can_view_reports"])) return;
+  try {
+    const data = await apiFetch("/api/udhaar?pending=1");
+    const badge = $("railUdhaarCount");
+    badge.textContent = data.pending_customers;
+    badge.classList.toggle("hidden", data.pending_customers <= 0);
+  } catch {
+    // ignore
+  }
+}
+
+async function loadUdhaarList() {
+  const q = $("udhaarSearchInput").value.trim();
+  const pendingOnly = $("udhaarShowAllCheck").checked ? "0" : "1";
+  const data = await apiFetch(`/api/udhaar?search=${encodeURIComponent(q)}&pending=${pendingOnly}`);
+  $("udhaarSummaryBadge").textContent = `Total Pending: ${currency(data.total_pending_amount)} (${data.pending_customers})`;
+
+  const body = $("udhaarTableBody");
+  const canCollect = hasPerm("can_bill");
+  if (!data.items.length) {
+    body.innerHTML = `<tr><td colspan="6" class="muted" style="text-align:center;padding:24px;">No Udhaar accounts match your filter.</td></tr>`;
+    return;
+  }
+
+  body.innerHTML = data.items
+    .map(
+      (c) => `
+      <tr>
+        <td><strong>${escapeHtml(c.name)}</strong></td>
+        <td>${escapeHtml(c.phone || "—")}</td>
+        <td class="num">${c.pending_bills_count}</td>
+        <td class="num">${escapeHtml((c.last_activity_at || c.updated_at || "").replace("T", " ").slice(0, 16))}</td>
+        <td class="num">
+          ${
+            c.balance_paise > 0
+              ? `<strong class="text-red">${currencyPaise(c.balance_paise)}</strong>`
+              : `<span class="badge badge-green">Settled</span>`
+          }
+        </td>
+        <td>
+          <div class="row-actions">
+            ${
+              c.balance_paise > 0 && canCollect
+                ? `<button type="button" class="btn btn-green btn-sm" data-collect-udhaar="${c.id}">Collect Payment</button>`
+                : `<button type="button" class="btn btn-soft btn-sm" data-collect-udhaar="${c.id}">View Ledger</button>`
+            }
+          </div>
+        </td>
+      </tr>
+    `
+    )
+    .join("");
+}
+
+async function openUdhaarCollectModal(customerId) {
+  try {
+    const ledger = await apiFetch(`/api/udhaar/${customerId}`);
+    const cust = ledger.customer;
+    $("udhaarCustId").value = String(cust.id);
+    $("udhaarModalTitle").textContent = cust.balance_paise > 0 ? `Collect Udhaar — ${cust.name}` : `Udhaar Ledger — ${cust.name}`;
+    $("udhaarCustomerSummary").innerHTML = `
+      <strong>${escapeHtml(cust.name)} ${cust.phone ? `(${escapeHtml(cust.phone)})` : ""}</strong>
+      <span>Pending Balance: <strong class="${cust.balance_paise > 0 ? "text-red" : "text-green"} num">${currencyPaise(cust.balance_paise)}</strong> · ${ledger.open_bills.length} open bill(s)</span>
+    `;
+    const payInput = $("udhaarPayAmount");
+    payInput.value = cust.balance_paise > 0 ? fromPaise(cust.balance_paise) : "0.00";
+    payInput.max = fromPaise(cust.balance_paise);
+    payInput.disabled = cust.balance_paise <= 0;
+    $("udhaarPayNotes").value = "";
+    $("udhaarCollectForm").querySelector('button[type="submit"]').disabled = cust.balance_paise <= 0;
+
+    $("udhaarLedgerHistory").innerHTML = ledger.transactions.length
+      ? ledger.transactions
+          .map(
+            (tx) => `
+            <div class="audit-item">
+              <div>
+                <span class="badge ${tx.tx_type === "PAYMENT" ? "badge-green" : tx.tx_type === "DEBIT" ? "badge-amber" : "badge-gray"}">${escapeHtml(tx.tx_type)}</span>
+                <strong>${tx.bill_no ? escapeHtml(tx.bill_no) : escapeHtml(tx.payment_mode)}</strong>
+                <span class="muted">${escapeHtml(tx.notes)}</span>
+              </div>
+              <strong class="num ${tx.tx_type === "PAYMENT" ? "text-green" : ""}">${currencyPaise(tx.amount_paise)}</strong>
+            </div>
+          `
+          )
+          .join("")
+      : `<div class="muted">No ledger history yet.</div>`;
+
+    $("udhaarCollectModal").showModal();
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+async function handleCollectUdhaarSubmit(ev) {
+  ev.preventDefault();
+  const customerId = Number($("udhaarCustId").value);
+  const payload = {
+    amount: $("udhaarPayAmount").value,
+    payment_mode: $("udhaarPayMode").value,
+    notes: $("udhaarPayNotes").value.trim(),
+  };
+  try {
+    await apiFetch(`/api/udhaar/${customerId}/collect`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    $("udhaarCollectModal").close();
+    showToast("Udhaar payment collected", "success");
+    loadUdhaarList();
+    refreshUdhaarBadge();
+  } catch (err) {
+    showToast(err.message, "error");
   }
 }
 
@@ -547,7 +886,7 @@ function renderInventoryTable() {
           <div class="med-cell-sub">${m.batch_no ? `Batch: ${escapeHtml(m.batch_no)}` : "No batch"}</div>
         </td>
         <td class="num">
-          <strong>${currency(m.rate)}</strong>
+          <strong>${currencyPaise(m.rate_paise)}</strong>
           <div class="med-cell-sub">GST ${m.gst_percent}%</div>
         </td>
         <td class="num">${stockBadgeHtml(m)}</td>
@@ -588,8 +927,7 @@ function openMedicineModal(med = null) {
 
 async function handleSaveMedicine(ev) {
   ev.preventDefault();
-  const fd = new FormData(ev.target);
-  const payload = Object.fromEntries(fd.entries());
+  const payload = Object.fromEntries(new FormData(ev.target).entries());
   const medId = payload.id;
   delete payload.id;
 
@@ -752,54 +1090,6 @@ async function handleCommitCsv() {
   }
 }
 
-/* ---------------- Dashboard Overview ---------------- */
-async function loadDashboard() {
-  const data = await apiFetch("/api/dashboard");
-  const inv = data.inventory;
-  const sales = data.sales;
-
-  $("kpiTodayRevenue").textContent = currency(sales.today_revenue);
-  $("kpiTodayBills").textContent = `${sales.today_bills} bill(s) today · Total ${currency(sales.total_revenue)}`;
-  $("kpiTotalMeds").textContent = inv.total_medicines;
-  $("kpiTotalUnits").textContent = `${inv.total_units} units · Value ${currency(inv.inventory_value)}`;
-  $("kpiExpiringSoon").textContent = inv.expiring_soon_count;
-  $("kpiLowStock").textContent = `${inv.low_stock_count} low stock item(s)`;
-  $("kpiExpiredCount").textContent = inv.expired_count;
-  $("kpiOutStock").textContent = `${inv.out_of_stock_count} out of stock`;
-
-  $("dashExpiryList").innerHTML = data.expiry_alerts.length
-    ? data.expiry_alerts
-        .map(
-          (m) => `
-          <div class="alert-item">
-            <div>
-              <strong>${escapeHtml(m.name)}</strong>
-              <div class="med-cell-sub">${escapeHtml(m.generic_name || "")} · Stock: ${m.stock}</div>
-            </div>
-            ${expiryBadgeHtml(m)}
-          </div>
-        `
-        )
-        .join("")
-    : `<div class="muted">No expired or expiring medicines right now.</div>`;
-
-  $("dashStockList").innerHTML = data.stock_alerts.length
-    ? data.stock_alerts
-        .map(
-          (m) => `
-          <div class="alert-item">
-            <div>
-              <strong>${escapeHtml(m.name)}</strong>
-              <div class="med-cell-sub">Min alert: ${m.min_stock} · Rack: ${escapeHtml(m.rack_location || "—")}</div>
-            </div>
-            ${stockBadgeHtml(m)}
-          </div>
-        `
-        )
-        .join("")
-    : `<div class="muted">All medicines are comfortably stocked.</div>`;
-}
-
 /* ---------------- Bill History & Receipt ---------------- */
 async function loadBillsHistory() {
   const q = $("billSearchInput").value.trim();
@@ -822,9 +1112,12 @@ async function loadBillsHistory() {
           ${b.customer_phone ? `<div class="med-cell-sub">${escapeHtml(b.customer_phone)}</div>` : ""}
         </td>
         <td>${escapeHtml(b.created_by_username || b.doctor_name || "—")}</td>
-        <td><span class="badge badge-blue">${escapeHtml(b.payment_mode)}</span></td>
+        <td>
+          <span class="badge ${b.payment_mode === "UDHAAR" ? "badge-amber" : b.payment_mode === "UPI" ? "badge-blue" : "badge-green"}">${escapeHtml(b.payment_mode)}</span>
+          ${b.balance_paise > 0 ? `<div class="med-cell-sub text-red">Due: ${currencyPaise(b.balance_paise)}</div>` : ""}
+        </td>
         <td class="num">${b.item_units}</td>
-        <td class="num"><strong>${currency(b.total_amount)}</strong></td>
+        <td class="num"><strong>${currencyPaise(b.total_paise)}</strong></td>
         <td>
           ${b.status === "VOID" ? `<span class="badge badge-red">VOID</span>` : `<span class="badge badge-green">PAID</span>`}
         </td>
@@ -854,8 +1147,8 @@ function openReceiptModal(bill) {
         </td>
         <td>${escapeHtml(it.batch_no || "—")}<div class="med-cell-sub">${escapeHtml(it.expiry_date || "")}</div></td>
         <td class="num">${it.qty}</td>
-        <td class="num">${currency(it.rate)}</td>
-        <td class="num"><strong>${currency(it.line_total)}</strong></td>
+        <td class="num">${currencyPaise(it.rate_paise)}</td>
+        <td class="num"><strong>${currencyPaise(it.line_total_paise)}</strong></td>
       </tr>
     `
     )
@@ -897,10 +1190,11 @@ function openReceiptModal(bill) {
     </table>
 
     <div class="receipt-totals">
-      <div class="row"><span>Subtotal</span><span class="num">${currency(bill.subtotal)}</span></div>
-      ${bill.discount_amount > 0 ? `<div class="row"><span>Discount (${bill.discount_percent}%)</span><span class="num">-${currency(bill.discount_amount)}</span></div>` : ""}
-      <div class="row"><span>${bill.tax_inclusive ? "GST (Included)" : "GST Added"}</span><span class="num">${currency(bill.tax_amount)}</span></div>
-      <div class="row grand"><span>Net Payable</span><span class="num">${currency(bill.total_amount)}</span></div>
+      <div class="row"><span>Subtotal</span><span class="num">${currencyPaise(bill.subtotal_paise)}</span></div>
+      ${bill.discount_paise > 0 ? `<div class="row"><span>Discount (${bill.discount_percent}%)</span><span class="num">-${currencyPaise(bill.discount_paise)}</span></div>` : ""}
+      <div class="row"><span>${bill.tax_inclusive ? "GST (Included)" : "GST Added"}</span><span class="num">${currencyPaise(bill.tax_paise)}</span></div>
+      <div class="row grand"><span>Net Payable</span><span class="num">${currencyPaise(bill.total_paise)}</span></div>
+      ${bill.balance_paise > 0 ? `<div class="row text-red"><span>Udhaar Balance Due</span><strong class="num">${currencyPaise(bill.balance_paise)}</strong></div>` : ""}
     </div>
 
     <div class="receipt-footer">
@@ -1044,14 +1338,13 @@ function getDesignerPermissions() {
 
 function renderAccessPreview() {
   const perms = getDesignerPermissions();
-  const badges = Object.entries(perms)
+  $("designerAccessPreview").innerHTML = Object.entries(perms)
     .map(([k, on]) =>
       on
         ? `<span class="badge badge-green">&#10003; ${escapeHtml(PERM_LABELS[k] || k)}</span>`
         : `<span class="badge badge-gray">&times; ${escapeHtml(PERM_LABELS[k] || k)}</span>`
     )
     .join("");
-  $("designerAccessPreview").innerHTML = badges;
 }
 
 async function handleSaveUser(ev) {
@@ -1093,7 +1386,6 @@ async function handleSaveUser(ev) {
 
 /* ---------------- Event Wiring ---------------- */
 function bindEvents() {
-  // Auth forms
   $("setupForm").addEventListener("submit", async (ev) => {
     ev.preventDefault();
     const payload = Object.fromEntries(new FormData(ev.target).entries());
@@ -1137,10 +1429,22 @@ function bindEvents() {
     showAuthGate(false);
   });
 
-  document.querySelectorAll(".nav-pill").forEach((btn) => {
+  document.querySelectorAll(".rail-btn").forEach((btn) => {
     btn.addEventListener("click", () => switchTab(btn.dataset.tab));
   });
   $("brandHomeBtn").addEventListener("click", () => switchTab(getFirstPermittedTab()));
+
+  // Home 4 card actions & Backup
+  $("homeNewBillCard").addEventListener("click", () => switchTab("billing"));
+  $("homeUdhaarCard").addEventListener("click", () => switchTab("udhaar"));
+  $("homeAlertsCard").addEventListener("click", () => {
+    $("invStatusFilter").value = "low_stock";
+    switchTab("medicines");
+  });
+  $("localFolderBackupBtn").addEventListener("click", saveLocalBackupSnapshot);
+  $("railBackupBtn").addEventListener("click", () => {
+    window.location.href = "/api/backup/sqlite";
+  });
 
   $("quickAddMedBtn").addEventListener("click", () => openMedicineModal());
   $("addMedicineBtn").addEventListener("click", () => openMedicineModal());
@@ -1157,8 +1461,23 @@ function bindEvents() {
     }
   });
 
-  // POS Search & Chips
-  $("posSearchInput").addEventListener("input", debounce(loadPosMedicines, 120));
+  // Keyboard-First POS Search
+  const posInput = $("posSearchInput");
+  posInput.addEventListener("input", debounce(loadPosMedicines, 100));
+  posInput.addEventListener("keydown", (ev) => {
+    if (ev.key === "ArrowDown") {
+      ev.preventDefault();
+      moveSearchHighlight(1);
+    } else if (ev.key === "ArrowUp") {
+      ev.preventDefault();
+      moveSearchHighlight(-1);
+    } else if (ev.key === "Enter" && !ev.ctrlKey) {
+      ev.preventDefault();
+      const target = state.posMedicines[state.posHighlightIdx];
+      if (target) addToCart(target.id);
+    }
+  });
+
   $("posFilterChips").addEventListener("click", (ev) => {
     const chip = ev.target.closest("[data-pos-filter]");
     if (!chip) return;
@@ -1169,32 +1488,39 @@ function bindEvents() {
     loadPosMedicines();
   });
 
-  $("posMedGrid").addEventListener("click", (ev) => {
-    const tile = ev.target.closest("[data-add-cart]");
-    if (tile) addToCart(Number(tile.dataset.addCart));
+  $("posSearchResults").addEventListener("click", (ev) => {
+    const row = ev.target.closest("[data-add-cart]");
+    if (row) addToCart(Number(row.dataset.addCart));
   });
 
-  // Cart interactions
-  $("cartItemsList").addEventListener("click", (ev) => {
-    const dec = ev.target.closest("[data-cart-dec]");
-    const inc = ev.target.closest("[data-cart-inc]");
-    const rem = ev.target.closest("[data-cart-remove]");
-    if (dec) {
-      const id = Number(dec.dataset.cartDec);
-      const it = state.cart.find((c) => c.medicine_id === id);
-      if (it) updateCartQty(id, it.qty - 1);
-    } else if (inc) {
-      const id = Number(inc.dataset.cartInc);
-      const it = state.cart.find((c) => c.medicine_id === id);
-      if (it) updateCartQty(id, it.qty + 1);
-    } else if (rem) {
-      updateCartQty(Number(rem.dataset.cartRemove), 0);
+  // Customer auto-fill phone when choosing known customer
+  $("billCustomerName").addEventListener("change", () => {
+    const val = $("billCustomerName").value.trim().toLowerCase();
+    const match = state.customers.find((c) => c.name.toLowerCase() === val);
+    if (match && match.phone && !$("billCustomerPhone").value.trim()) {
+      $("billCustomerPhone").value = match.phone;
     }
   });
 
-  $("cartItemsList").addEventListener("change", (ev) => {
-    const inp = ev.target.closest("[data-cart-input]");
-    if (inp) updateCartQty(Number(inp.dataset.cartInput), inp.value);
+  // Single-mode Payment Buttons
+  document.querySelectorAll("[data-pay-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => setPaymentMode(btn.dataset.payMode));
+  });
+
+  // Middle Bill Table Inline Edits (Qty & Rate)
+  $("cartTableBody").addEventListener("change", (ev) => {
+    const qtyInp = ev.target.closest("[data-cart-qty]");
+    const rateInp = ev.target.closest("[data-cart-rate]");
+    if (qtyInp) {
+      updateCartItem(Number(qtyInp.dataset.cartQty), qtyInp.value, null);
+    } else if (rateInp) {
+      updateCartItem(Number(rateInp.dataset.cartRate), null, toPaise(rateInp.value));
+    }
+  });
+
+  $("cartTableBody").addEventListener("click", (ev) => {
+    const rem = ev.target.closest("[data-cart-remove]");
+    if (rem) updateCartItem(Number(rem.dataset.cartRemove), 0);
   });
 
   $("clearCartBtn").addEventListener("click", () => {
@@ -1204,6 +1530,15 @@ function bindEvents() {
   $("billDiscountPct").addEventListener("input", renderCart);
   $("billTaxInclusive").addEventListener("change", renderCart);
   $("generateBillBtn").addEventListener("click", handleGenerateBill);
+
+  // Udhaar Ledger
+  $("udhaarSearchInput").addEventListener("input", debounce(loadUdhaarList, 130));
+  $("udhaarShowAllCheck").addEventListener("change", loadUdhaarList);
+  $("udhaarTableBody").addEventListener("click", (ev) => {
+    const btn = ev.target.closest("[data-collect-udhaar]");
+    if (btn) openUdhaarCollectModal(Number(btn.dataset.collectUdhaar));
+  });
+  $("udhaarCollectForm").addEventListener("submit", handleCollectUdhaarSubmit);
 
   // Inventory controls
   $("invSearchInput").addEventListener("input", debounce(loadInventory, 140));
@@ -1279,6 +1614,7 @@ function bindEvents() {
         showToast("Bill voided & stock restored", "success");
         loadBillsHistory();
         loadPosMedicines();
+        refreshUdhaarBadge();
       } catch (err) {
         showToast(err.message, "error");
       }
@@ -1320,11 +1656,24 @@ function bindEvents() {
     btn.addEventListener("click", () => $(btn.dataset.closeModal).close());
   });
 
+  // Global Keyboard Shortcuts: F2 or / -> Search; Ctrl+Enter -> Save & Print on Billing Counter
   document.addEventListener("keydown", (ev) => {
+    if (ev.key === "F2") {
+      ev.preventDefault();
+      if (state.activeTab !== "billing" && hasPerm("can_bill")) switchTab("billing");
+      $("posSearchInput").focus();
+      return;
+    }
+    if (ev.ctrlKey && ev.key === "Enter" && state.activeTab === "billing" && state.cart.length > 0) {
+      ev.preventDefault();
+      handleGenerateBill();
+      return;
+    }
     if (ev.key === "/" && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) {
       ev.preventDefault();
       if (state.activeTab === "billing") $("posSearchInput").focus();
       if (state.activeTab === "medicines") $("invSearchInput").focus();
+      if (state.activeTab === "udhaar") $("udhaarSearchInput").focus();
       if (state.activeTab === "history") $("billSearchInput").focus();
     }
   });
@@ -1332,6 +1681,7 @@ function bindEvents() {
 
 async function initApp() {
   bindEvents();
+  setPaymentMode("CASH");
   renderCart();
   await checkInitialAuth();
 }

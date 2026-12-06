@@ -1,4 +1,4 @@
-"""SQLite database initialization, migrations, and connection helpers for MediBook."""
+"""SQLite database initialization, integer-paise migrations, backups, and transactions."""
 
 from __future__ import annotations
 
@@ -33,16 +33,26 @@ def get_db_path() -> Path:
     return DEFAULT_DB_PATH
 
 
+def get_backup_dir() -> Path:
+    """Return the local SQLite backup directory next to the active database."""
+    return get_db_path().parent / "backups"
+
+
 def now_iso() -> str:
     """Return current local ISO-8601 timestamp truncated to seconds."""
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
 def connect(db_path: Path | None = None) -> sqlite3.Connection:
-    """Open a tuned SQLite connection with row factory and WAL mode."""
+    """Open a tuned SQLite connection with explicit transaction control and WAL mode."""
     target = db_path or get_db_path()
     target.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(target), check_same_thread=False, timeout=15.0)
+    conn = sqlite3.connect(
+        str(target),
+        check_same_thread=False,
+        timeout=15.0,
+        isolation_level=None,
+    )
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA synchronous=NORMAL;")
@@ -54,13 +64,16 @@ def connect(db_path: Path | None = None) -> sqlite3.Connection:
 
 @contextmanager
 def db_session(db_path: Path | None = None) -> Iterator[sqlite3.Connection]:
-    """Context manager that commits on success, rolls back on error, and closes."""
+    """Context manager wrapping operations in an explicit SQLite transaction."""
     conn = connect(db_path)
+    conn.execute("BEGIN TRANSACTION;")
     try:
         yield conn
-        conn.commit()
+        if conn.in_transaction:
+            conn.execute("COMMIT;")
     except Exception:
-        conn.rollback()
+        if conn.in_transaction:
+            conn.execute("ROLLBACK;")
         raise
     finally:
         conn.close()
@@ -75,6 +88,7 @@ CREATE TABLE IF NOT EXISTS medicines (
     manufacturer TEXT NOT NULL DEFAULT '',
     batch_no TEXT NOT NULL DEFAULT '',
     rate REAL NOT NULL CHECK(rate >= 0),
+    rate_paise INTEGER NOT NULL DEFAULT 0 CHECK(rate_paise >= 0),
     gst_percent REAL NOT NULL DEFAULT 0 CHECK(gst_percent >= 0 AND gst_percent <= 100),
     stock INTEGER NOT NULL DEFAULT 0 CHECK(stock >= 0),
     min_stock INTEGER NOT NULL DEFAULT 10 CHECK(min_stock >= 0),
@@ -90,19 +104,39 @@ CREATE INDEX IF NOT EXISTS idx_medicines_generic ON medicines(generic_name COLLA
 CREATE INDEX IF NOT EXISTS idx_medicines_expiry ON medicines(expiry_date);
 CREATE INDEX IF NOT EXISTS idx_medicines_name_batch ON medicines(name COLLATE NOCASE, batch_no COLLATE NOCASE);
 
+CREATE TABLE IF NOT EXISTS customers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    phone TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    balance_paise INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_customers_name ON customers(name COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_customers_phone ON customers(phone);
+
 CREATE TABLE IF NOT EXISTS bills (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     bill_no TEXT NOT NULL UNIQUE,
+    customer_id INTEGER REFERENCES customers(id) ON DELETE SET NULL,
     customer_name TEXT NOT NULL DEFAULT 'Walk-in Customer',
     customer_phone TEXT NOT NULL DEFAULT '',
     doctor_name TEXT NOT NULL DEFAULT '',
-    payment_mode TEXT NOT NULL DEFAULT 'Cash',
+    payment_mode TEXT NOT NULL DEFAULT 'CASH',
     tax_inclusive INTEGER NOT NULL DEFAULT 1,
     subtotal REAL NOT NULL DEFAULT 0,
+    subtotal_paise INTEGER NOT NULL DEFAULT 0,
     discount_percent REAL NOT NULL DEFAULT 0,
     discount_amount REAL NOT NULL DEFAULT 0,
+    discount_paise INTEGER NOT NULL DEFAULT 0,
     tax_amount REAL NOT NULL DEFAULT 0,
+    tax_paise INTEGER NOT NULL DEFAULT 0,
     total_amount REAL NOT NULL DEFAULT 0,
+    total_paise INTEGER NOT NULL DEFAULT 0,
+    paid_paise INTEGER NOT NULL DEFAULT 0,
+    balance_paise INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'PAID',
     notes TEXT NOT NULL DEFAULT '',
     created_by_user_id INTEGER,
@@ -112,6 +146,7 @@ CREATE TABLE IF NOT EXISTS bills (
 
 CREATE INDEX IF NOT EXISTS idx_bills_created_at ON bills(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_bills_customer ON bills(customer_name COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_bills_customer_id ON bills(customer_id);
 
 CREATE TABLE IF NOT EXISTS bill_items (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -123,11 +158,27 @@ CREATE TABLE IF NOT EXISTS bill_items (
     expiry_date TEXT NOT NULL DEFAULT '',
     qty INTEGER NOT NULL CHECK(qty > 0),
     rate REAL NOT NULL,
+    rate_paise INTEGER NOT NULL DEFAULT 0,
     gst_percent REAL NOT NULL DEFAULT 0,
-    line_total REAL NOT NULL
+    line_total REAL NOT NULL,
+    line_total_paise INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_bill_items_bill_id ON bill_items(bill_id);
+
+CREATE TABLE IF NOT EXISTS udhaar_transactions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+    bill_id INTEGER REFERENCES bills(id) ON DELETE SET NULL,
+    tx_type TEXT NOT NULL,
+    amount_paise INTEGER NOT NULL CHECK(amount_paise >= 0),
+    payment_mode TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    actor_username TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_udhaar_tx_customer ON udhaar_transactions(customer_id, id DESC);
 
 CREATE TABLE IF NOT EXISTS shop_settings (
     key TEXT PRIMARY KEY,
@@ -191,13 +242,78 @@ def _ensure_column(conn: sqlite3.Connection, table: str, column: str, definition
 
 
 def init_db(db_path: Path | None = None) -> None:
-    """Create database tables, indexes, safe migrations, and default settings."""
-    with db_session(db_path) as conn:
+    """Create database tables, indexes, integer-paise migrations, and default settings."""
+    conn = connect(db_path)
+    try:
         conn.executescript(SCHEMA_SQL)
+        conn.execute("BEGIN TRANSACTION;")
+
+        # Safe column additions for older MediBook databases
+        _ensure_column(conn, "medicines", "rate_paise", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "bills", "customer_id", "INTEGER REFERENCES customers(id) ON DELETE SET NULL")
+        _ensure_column(conn, "bills", "subtotal_paise", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "bills", "discount_paise", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "bills", "tax_paise", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "bills", "total_paise", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "bills", "paid_paise", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "bills", "balance_paise", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "bills", "created_by_user_id", "INTEGER")
         _ensure_column(conn, "bills", "created_by_username", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "bill_items", "rate_paise", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "bill_items", "line_total_paise", "INTEGER NOT NULL DEFAULT 0")
+
+        # Backfill integer paise from legacy REAL columns idempotently
+        conn.execute(
+            "UPDATE medicines SET rate_paise = CAST(ROUND(rate * 100) AS INTEGER) "
+            "WHERE rate_paise = 0 AND rate > 0"
+        )
+        conn.execute(
+            "UPDATE bills SET "
+            "subtotal_paise = CAST(ROUND(subtotal * 100) AS INTEGER), "
+            "discount_paise = CAST(ROUND(discount_amount * 100) AS INTEGER), "
+            "tax_paise = CAST(ROUND(tax_amount * 100) AS INTEGER), "
+            "total_paise = CAST(ROUND(total_amount * 100) AS INTEGER) "
+            "WHERE total_paise = 0 AND total_amount > 0"
+        )
+        conn.execute(
+            "UPDATE bills SET paid_paise = total_paise "
+            "WHERE status = 'PAID' AND UPPER(payment_mode) != 'UDHAAR' AND paid_paise = 0 AND balance_paise = 0 AND total_paise > 0"
+        )
+        conn.execute(
+            "UPDATE bill_items SET "
+            "rate_paise = CAST(ROUND(rate * 100) AS INTEGER), "
+            "line_total_paise = CAST(ROUND(line_total * 100) AS INTEGER) "
+            "WHERE line_total_paise = 0 AND line_total > 0"
+        )
+
         for key, value in DEFAULT_SETTINGS.items():
             conn.execute(
                 "INSERT OR IGNORE INTO shop_settings (key, value) VALUES (?, ?)",
                 (key, value),
             )
+        conn.execute("COMMIT;")
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK;")
+        raise
+    finally:
+        conn.close()
+
+
+def create_sqlite_backup(dest_path: Path, db_path: Path | None = None) -> Path:
+    """Safely snapshot the active SQLite database (WAL-safe) and verify integrity."""
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    if dest_path.exists():
+        dest_path.unlink()
+
+    src = connect(db_path)
+    dst = sqlite3.connect(str(dest_path))
+    try:
+        src.backup(dst)
+        check = dst.execute("PRAGMA integrity_check;").fetchone()
+        if not check or check[0] != "ok":
+            raise RuntimeError(f"Backup integrity check failed: {check}")
+    finally:
+        dst.close()
+        src.close()
+    return dest_path

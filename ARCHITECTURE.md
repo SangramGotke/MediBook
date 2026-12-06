@@ -83,16 +83,19 @@ Every user receives a **Role Preset** plus 7 individually toggleable **Granular 
 3. Click any existing person in the left **App Users & Realtime Presence** table to edit their privileges, reset their password, suspend their account, or click **Sign Out** to revoke active sessions immediately.
 4. The **Realtime Activity Stream** below the user list shows logins, bills generated, CSV imports, and permission edits as they happen.
 
-### C. Quick Billing (**Quick Bill** tab)
-1. Press `/` to focus search and type a brand name (`Dolo 650`), generic salt (`Paracetamol`), batch, or rack (`A-01`).
-2. Expired or out-of-stock tablets are automatically blocked from billing.
-3. Click medicines to add them to the bill cart, adjust quantities, enter optional patient/doctor details and discount %, and choose **Rates include GST (MRP)** or **Add GST**.
-4. Click **Generate & Print Bill** -> stock is deducted atomically in SQLite and a clean printable/PDF receipt opens.
+### C. Keyboard-First Billing Counter (**Billing Counter** tab)
+1. Press `/` or `F2` to focus search and type a brand name (`Dolo 650`), generic salt (`Paracetamol`), batch, or rack (`A-01`).
+2. Use `ArrowUp` / `ArrowDown` and press `Enter` (or click any row) to add an item; the search bar clears automatically for the next medicine.
+3. Expired or out-of-stock tablets are blocked automatically; **Low Stock** and **Near Expiry** badges appear inline in search results and bill rows.
+4. Edit **Qty** or **Rate** inline directly in the middle bill table, pick a single payment mode (**`CASH`**, **`UPI`**, or **`UDHAAR`** credit — customer name required for `UDHAAR`), and press `Ctrl+Enter` (or click **Save & Print**) to deduct stock atomically and open the receipt.
 
-### D. Biller CSV Import (**Biller CSV** tab)
-1. Drop any `.csv` file from your wholesaler/biller (or download the sample template).
-2. MediBook auto-detects headers (`name`/`tablet`, `generic_name`/`salt`, `rate`/`mrp`, `stock`/`qty`, `expiry_date`/`exp`, `batch_no`, `rack`) and date formats (`YYYY-MM-DD`, `DD-MM-YYYY`, `MM/YYYY`, `Mon-YYYY`).
-3. Inspect the preview table and row validation summary, choose **Update existing & ADD stock** (or Replace / Insert Only), and click **Confirm & Import**.
+### D. Udhaar Ledger & 1-Click Payment Collection (**Udhaar** tab)
+1. Open **Udhaar** from the left rail (or click the **Pending Udhaar** card on **Home**).
+2. Click **Collect Payment** on any customer row to record a full or partial settlement in `CASH` or `UPI`; the customer's balance and linked bills update atomically.
+
+### E. Biller CSV Import & 1-Click SQLite Backup
+1. Drop any `.csv` file from your wholesaler/biller in **Biller CSV** (auto-detects `name`/`tablet`, `generic_name`/`salt`, `rate`/`mrp`, `stock`/`qty`, `expiry_date`/`exp` and dates like `YYYY-MM-DD`, `MM/YYYY`, `Mon-YYYY`).
+2. Use **Backup Database** on the left rail or **Home** view (`GET /api/backup/sqlite` or `POST /api/backup/local`) to save a WAL-safe, integrity-checked `.db` snapshot to your PC or USB drive.
 
 ---
 
@@ -115,9 +118,10 @@ sequenceDiagram
     Staff->>Staff: Re-render tabs/buttons or lock screen immediately
 ```
 
-### Database Schema Summary
-- `medicines`: Master inventory (`name`, `generic_name`, `category`, `manufacturer`, `batch_no`, `rate`, `gst_percent`, `stock`, `min_stock`, `expiry_date`, `rack_location`, `notes`).
-- `bills` & `bill_items`: Invoices (`bill_no`, customer/doctor metadata, discount, tax, total, `status` `PAID`/`VOID`, `created_by_user_id`, `created_by_username`) and line items.
+### Database Schema Summary (Integer-Paise Accounting)
+- `medicines`: Master inventory (`name`, `generic_name`, `category`, `manufacturer`, `batch_no`, `rate_paise`, `gst_percent`, `stock`, `min_stock`, `expiry_date`, `rack_location`, `notes`).
+- `customers` & `udhaar_transactions`: Village/clinic credit accounts (`name`, `phone`, `balance_paise`) and immutable ledger entries (`DEBIT`, `PAYMENT`, `VOID_REVERSAL`).
+- `bills` & `bill_items`: Invoices (`bill_no`, `customer_id`, `payment_mode` `CASH`/`UPI`/`UDHAAR`, `subtotal_paise`, `discount_paise`, `tax_paise`, `total_paise`, `paid_paise`, `balance_paise`, `status` `PAID`/`VOID`, `created_by_user_id`, `created_by_username`) and line items (`rate_paise`, `line_total_paise`).
 - `users` & `sessions`: PBKDF2-HMAC-SHA256 password hashes with random salts, JSON privilege flags, active state, `last_seen_at` presence timestamp, and 14-day local session tokens.
 - `audit_logs`: Immutable trail of `actor_username`, `action`, `target`, `details`, and timestamp.
 - `shop_settings`: Key-value store for pharmacy receipt header, currency symbol, and expiry warning window.

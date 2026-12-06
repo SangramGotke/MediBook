@@ -8,9 +8,32 @@ import io
 import re
 import sqlite3
 from datetime import date, datetime, timedelta
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any
 
 from app.db import now_iso
+
+ALLOWED_PAYMENT_MODES = {"CASH", "UPI", "UDHAAR"}
+
+
+def to_paise(amount: Any, field_name: str = "amount") -> int:
+    """Convert a decimal rupee/currency amount into exact integer minor units (paise)."""
+    if isinstance(amount, bool):
+        raise ValidationError(f"Invalid {field_name}: '{amount}'")
+    if isinstance(amount, int):
+        return amount * 100
+    text = re.sub(r"[₹$€£,\s%]", "", str(amount).strip())
+    text = re.sub(r"^(?:rs\.?|inr)\s*", "", text, flags=re.IGNORECASE)
+    try:
+        dec = Decimal(text)
+    except (InvalidOperation, ValueError) as exc:
+        raise ValidationError(f"Invalid {field_name}: '{amount}'") from exc
+    return int((dec * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def from_paise(paise: int | None) -> float:
+    """Convert integer minor units (paise) to a 2-decimal display float."""
+    return round(int(paise or 0) / 100.0, 2)
 
 MONTH_MAP = {
     "jan": 1, "january": 1,
@@ -214,6 +237,11 @@ def enrich_medicine(
     item["days_to_expiry"] = delta
     item["expiry_status"] = expiry_status
     item["stock_status"] = stock_status
+    rate_paise = int(item.get("rate_paise") or 0)
+    if rate_paise == 0 and float(item.get("rate") or 0) > 0:
+        rate_paise = to_paise(item["rate"], "rate")
+    item["rate_paise"] = rate_paise
+    item["rate"] = from_paise(rate_paise)
     return item
 
 
@@ -230,9 +258,16 @@ def validate_medicine_payload(data: dict[str, Any]) -> dict[str, Any]:
     rack_location = str(data.get("rack_location") or "").strip()
     notes = str(data.get("notes") or "").strip()
 
-    rate = round(parse_number(data.get("rate"), field_name="rate"), 2)
-    if rate < 0:
+    if data.get("rate_paise") is not None and str(data.get("rate_paise")).strip() != "":
+        rate_paise = parse_int(data.get("rate_paise"), field_name="rate_paise")
+    else:
+        rate_val = parse_number(data.get("rate"), field_name="rate")
+        if rate_val < 0:
+            raise ValidationError("Rate cannot be negative")
+        rate_paise = to_paise(rate_val, field_name="rate")
+    if rate_paise < 0:
         raise ValidationError("Rate cannot be negative")
+    rate = from_paise(rate_paise)
 
     gst_percent = round(parse_number(data.get("gst_percent"), default=0.0, field_name="gst_percent"), 2)
     if gst_percent < 0 or gst_percent > 100:
@@ -249,6 +284,7 @@ def validate_medicine_payload(data: dict[str, Any]) -> dict[str, Any]:
         "manufacturer": manufacturer,
         "batch_no": batch_no,
         "rate": rate,
+        "rate_paise": rate_paise,
         "gst_percent": gst_percent,
         "stock": stock,
         "min_stock": min_stock,
@@ -341,15 +377,15 @@ def create_medicine(conn: sqlite3.Connection, payload: dict[str, Any]) -> dict[s
         """
         INSERT INTO medicines (
             name, generic_name, category, manufacturer, batch_no,
-            rate, gst_percent, stock, min_stock, expiry_date,
+            rate, rate_paise, gst_percent, stock, min_stock, expiry_date,
             rack_location, notes, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             clean["name"], clean["generic_name"], clean["category"], clean["manufacturer"],
-            clean["batch_no"], clean["rate"], clean["gst_percent"], clean["stock"],
-            clean["min_stock"], clean["expiry_date"], clean["rack_location"], clean["notes"],
-            ts, ts,
+            clean["batch_no"], clean["rate"], clean["rate_paise"], clean["gst_percent"],
+            clean["stock"], clean["min_stock"], clean["expiry_date"], clean["rack_location"],
+            clean["notes"], ts, ts,
         ),
     )
     row = conn.execute("SELECT * FROM medicines WHERE id = ?", (cur.lastrowid,)).fetchone()
@@ -362,6 +398,8 @@ def update_medicine(conn: sqlite3.Connection, medicine_id: int, payload: dict[st
     if not existing:
         raise LookupError("Medicine not found")
     merged = dict(existing)
+    if "rate" in payload and "rate_paise" not in payload:
+        merged.pop("rate_paise", None)
     merged.update({k: v for k, v in payload.items() if v is not None})
     clean = validate_medicine_payload(merged)
     ts = now_iso()
@@ -369,15 +407,15 @@ def update_medicine(conn: sqlite3.Connection, medicine_id: int, payload: dict[st
         """
         UPDATE medicines SET
             name = ?, generic_name = ?, category = ?, manufacturer = ?, batch_no = ?,
-            rate = ?, gst_percent = ?, stock = ?, min_stock = ?, expiry_date = ?,
+            rate = ?, rate_paise = ?, gst_percent = ?, stock = ?, min_stock = ?, expiry_date = ?,
             rack_location = ?, notes = ?, updated_at = ?
         WHERE id = ?
         """,
         (
             clean["name"], clean["generic_name"], clean["category"], clean["manufacturer"],
-            clean["batch_no"], clean["rate"], clean["gst_percent"], clean["stock"],
-            clean["min_stock"], clean["expiry_date"], clean["rack_location"], clean["notes"],
-            ts, medicine_id,
+            clean["batch_no"], clean["rate"], clean["rate_paise"], clean["gst_percent"],
+            clean["stock"], clean["min_stock"], clean["expiry_date"], clean["rack_location"],
+            clean["notes"], ts, medicine_id,
         ),
     )
     row = conn.execute("SELECT * FROM medicines WHERE id = ?", (medicine_id,)).fetchone()
@@ -544,6 +582,7 @@ def commit_csv_import(
                     category = ?,
                     manufacturer = COALESCE(NULLIF(?, ''), manufacturer),
                     rate = ?,
+                    rate_paise = ?,
                     gst_percent = ?,
                     stock = ?,
                     min_stock = ?,
@@ -555,7 +594,7 @@ def commit_csv_import(
                 """,
                 (
                     clean["generic_name"], clean["category"], clean["manufacturer"],
-                    clean["rate"], clean["gst_percent"], new_stock, clean["min_stock"],
+                    clean["rate"], clean["rate_paise"], clean["gst_percent"], new_stock, clean["min_stock"],
                     clean["expiry_date"], clean["rack_location"], clean["notes"], ts,
                     existing["id"],
                 ),
@@ -566,15 +605,15 @@ def commit_csv_import(
                 """
                 INSERT INTO medicines (
                     name, generic_name, category, manufacturer, batch_no,
-                    rate, gst_percent, stock, min_stock, expiry_date,
+                    rate, rate_paise, gst_percent, stock, min_stock, expiry_date,
                     rack_location, notes, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     clean["name"], clean["generic_name"], clean["category"], clean["manufacturer"],
-                    clean["batch_no"], clean["rate"], clean["gst_percent"], clean["stock"],
-                    clean["min_stock"], clean["expiry_date"], clean["rack_location"], clean["notes"],
-                    ts, ts,
+                    clean["batch_no"], clean["rate"], clean["rate_paise"], clean["gst_percent"],
+                    clean["stock"], clean["min_stock"], clean["expiry_date"], clean["rack_location"],
+                    clean["notes"], ts, ts,
                 ),
             )
             inserted += 1
@@ -614,23 +653,76 @@ def _generate_bill_no(conn: sqlite3.Connection) -> str:
     return f"{prefix}{seq:04d}"
 
 
+def _normalize_payment_mode(raw: str, allow_udhaar: bool = True) -> str:
+    mode = (raw or "CASH").strip().upper()
+    if mode not in ALLOWED_PAYMENT_MODES:
+        raise ValidationError("Payment mode must be CASH, UPI, or UDHAAR")
+    if mode == "UDHAAR" and not allow_udhaar:
+        raise ValidationError("Payment collection must be CASH or UPI")
+    return mode
+
+
+def _find_or_create_customer(
+    conn: sqlite3.Connection,
+    name: str,
+    phone: str = "",
+) -> sqlite3.Row:
+    clean_name = name.strip()
+    clean_phone = phone.strip()
+    row = None
+    if clean_phone:
+        row = conn.execute(
+            "SELECT * FROM customers WHERE LOWER(name) = LOWER(?) AND phone = ? LIMIT 1",
+            (clean_name, clean_phone),
+        ).fetchone()
+    if not row:
+        row = conn.execute(
+            "SELECT * FROM customers WHERE LOWER(name) = LOWER(?) LIMIT 1",
+            (clean_name,),
+        ).fetchone()
+    if row:
+        if clean_phone and not row["phone"]:
+            conn.execute(
+                "UPDATE customers SET phone = ?, updated_at = ? WHERE id = ?",
+                (clean_phone, now_iso(), row["id"]),
+            )
+            row = conn.execute("SELECT * FROM customers WHERE id = ?", (row["id"],)).fetchone()
+        return row
+    ts = now_iso()
+    cur = conn.execute(
+        """
+        INSERT INTO customers (name, phone, notes, balance_paise, created_at, updated_at)
+        VALUES (?, ?, '', 0, ?, ?)
+        """,
+        (clean_name, clean_phone, ts, ts),
+    )
+    return conn.execute("SELECT * FROM customers WHERE id = ?", (cur.lastrowid,)).fetchone()
+
+
 def create_bill(
     conn: sqlite3.Connection,
     payload: dict[str, Any],
     actor: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Create a bill, validate stock & expiry, and deduct inventory atomically."""
+    """Create a bill using integer-paise arithmetic, validate stock/expiry, and update Udhaar."""
     items_in = payload.get("items") or []
     if not items_in:
         raise ValidationError("Add at least one medicine to generate a bill")
 
-    customer_name = str(payload.get("customer_name") or "").strip() or "Walk-in Customer"
+    raw_customer_name = str(payload.get("customer_name") or "").strip()
     customer_phone = str(payload.get("customer_phone") or "").strip()
     doctor_name = str(payload.get("doctor_name") or "").strip()
-    payment_mode = str(payload.get("payment_mode") or "Cash").strip() or "Cash"
+    payment_mode = _normalize_payment_mode(str(payload.get("payment_mode") or "CASH"), allow_udhaar=True)
     notes = str(payload.get("notes") or "").strip()
     tax_inclusive = bool(payload.get("tax_inclusive", True))
     allow_expired = bool(payload.get("allow_expired", False))
+
+    if payment_mode == "UDHAAR" and (
+        not raw_customer_name or raw_customer_name.lower() == "walk-in customer"
+    ):
+        raise ValidationError("Customer name is required for Udhaar (credit) bills")
+
+    customer_name = raw_customer_name or "Walk-in Customer"
 
     discount_percent = round(
         parse_number(payload.get("discount_percent"), default=0.0, field_name="discount_percent"), 2
@@ -638,34 +730,46 @@ def create_bill(
     if discount_percent < 0 or discount_percent > 100:
         raise ValidationError("Discount % must be between 0 and 100")
 
-    # Merge duplicate medicine_id entries in the same cart
+    today_iso = date.today().isoformat()
+    prepared_items: list[dict[str, Any]] = []
     qty_by_med: dict[int, int] = {}
+    med_cache: dict[int, sqlite3.Row] = {}
+    subtotal_paise = 0
+
     for entry in items_in:
         med_id = int(entry["medicine_id"])
         qty = parse_int(entry.get("qty"), field_name="qty")
         if qty <= 0:
             raise ValidationError("Quantity must be greater than 0")
-        qty_by_med[med_id] = qty_by_med.get(med_id, 0) + qty
+        med = med_cache.get(med_id)
+        if med is None:
+            med = conn.execute("SELECT * FROM medicines WHERE id = ?", (med_id,)).fetchone()
+            if not med:
+                raise ValidationError(f"Medicine ID {med_id} does not exist")
+            med_cache[med_id] = med
 
-    today_iso = date.today().isoformat()
-    prepared_items: list[dict[str, Any]] = []
-    raw_subtotal = 0.0
-
-    for med_id, qty in qty_by_med.items():
-        med = conn.execute("SELECT * FROM medicines WHERE id = ?", (med_id,)).fetchone()
-        if not med:
-            raise ValidationError(f"Medicine ID {med_id} does not exist")
         if med["expiry_date"] < today_iso and not allow_expired:
             raise ValidationError(
                 f"Cannot bill '{med['name']}' — expired on {med['expiry_date']}"
             )
-        if int(med["stock"]) < qty:
+        qty_by_med[med_id] = qty_by_med.get(med_id, 0) + qty
+        if int(med["stock"]) < qty_by_med[med_id]:
             raise ValidationError(
-                f"Insufficient stock for '{med['name']}': requested {qty}, available {med['stock']}"
+                f"Insufficient stock for '{med['name']}': requested {qty_by_med[med_id]}, available {med['stock']}"
             )
-        rate = float(med["rate"])
-        line_gross = round(rate * qty, 2)
-        raw_subtotal += line_gross
+
+        if entry.get("rate_paise") is not None and str(entry.get("rate_paise")).strip() != "":
+            unit_paise = parse_int(entry.get("rate_paise"), field_name="rate_paise")
+        elif entry.get("rate") is not None and str(entry.get("rate")).strip() != "":
+            unit_paise = to_paise(entry.get("rate"), field_name="rate")
+        else:
+            unit_paise = int(med["rate_paise"] or to_paise(med["rate"], "rate"))
+
+        if unit_paise < 0:
+            raise ValidationError("Item rate cannot be negative")
+
+        line_paise = unit_paise * qty
+        subtotal_paise += line_paise
         prepared_items.append({
             "medicine_id": med_id,
             "medicine_name": med["name"],
@@ -673,31 +777,45 @@ def create_bill(
             "batch_no": med["batch_no"],
             "expiry_date": med["expiry_date"],
             "qty": qty,
-            "rate": rate,
+            "rate_paise": unit_paise,
+            "rate": from_paise(unit_paise),
             "gst_percent": float(med["gst_percent"]),
-            "line_total": line_gross,
+            "line_total_paise": line_paise,
+            "line_total": from_paise(line_paise),
         })
 
-    raw_subtotal = round(raw_subtotal, 2)
-    discount_amount = round(raw_subtotal * (discount_percent / 100.0), 2)
-    discounted_factor = 1.0 - (discount_percent / 100.0)
+    disc_dec = Decimal(str(discount_percent)) / Decimal("100")
+    discount_paise = int((Decimal(subtotal_paise) * disc_dec).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    factor_dec = Decimal("1") - disc_dec
 
-    tax_amount = 0.0
+    tax_dec_total = Decimal("0")
     for it in prepared_items:
-        net_line = it["line_total"] * discounted_factor
-        gst_pct = it["gst_percent"]
+        net_line_paise = Decimal(it["line_total_paise"]) * factor_dec
+        gst_pct = Decimal(str(it["gst_percent"]))
         if gst_pct > 0:
             if tax_inclusive:
-                # Extract GST included inside MRP
-                tax_amount += net_line - (net_line / (1.0 + gst_pct / 100.0))
+                tax_dec_total += net_line_paise - (net_line_paise / (Decimal("1") + gst_pct / Decimal("100")))
             else:
-                tax_amount += net_line * (gst_pct / 100.0)
+                tax_dec_total += net_line_paise * (gst_pct / Decimal("100"))
 
-    tax_amount = round(tax_amount, 2)
+    tax_paise = int(tax_dec_total.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
     if tax_inclusive:
-        total_amount = round(raw_subtotal - discount_amount, 2)
+        total_paise = max(0, subtotal_paise - discount_paise)
     else:
-        total_amount = round(raw_subtotal - discount_amount + tax_amount, 2)
+        total_paise = max(0, subtotal_paise - discount_paise + tax_paise)
+
+    customer_id: int | None = None
+    if payment_mode == "UDHAAR" or raw_customer_name:
+        if payment_mode == "UDHAAR" or customer_phone:
+            cust = _find_or_create_customer(conn, customer_name, customer_phone)
+            customer_id = int(cust["id"])
+
+    if payment_mode == "UDHAAR":
+        paid_paise = 0
+        balance_paise = total_paise
+    else:
+        paid_paise = total_paise
+        balance_paise = 0
 
     ts = now_iso()
     bill_no = _generate_bill_no(conn)
@@ -705,18 +823,19 @@ def create_bill(
     cur = conn.execute(
         """
         INSERT INTO bills (
-            bill_no, customer_name, customer_phone, doctor_name, payment_mode,
-            tax_inclusive, subtotal, discount_percent, discount_amount,
-            tax_amount, total_amount, status, notes, created_by_user_id, created_by_username, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PAID', ?, ?, ?, ?)
+            bill_no, customer_id, customer_name, customer_phone, doctor_name, payment_mode,
+            tax_inclusive, subtotal, subtotal_paise, discount_percent,
+            discount_amount, discount_paise, tax_amount, tax_paise,
+            total_amount, total_paise, paid_paise, balance_paise,
+            status, notes, created_by_user_id, created_by_username, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PAID', ?, ?, ?, ?)
         """,
         (
-            bill_no, customer_name, customer_phone, doctor_name, payment_mode,
-            1 if tax_inclusive else 0, raw_subtotal, discount_percent,
-            discount_amount, tax_amount, total_amount, notes,
-            actor["id"] if actor else None,
-            actor["username"] if actor else "",
-            ts,
+            bill_no, customer_id, customer_name, customer_phone, doctor_name, payment_mode,
+            1 if tax_inclusive else 0, from_paise(subtotal_paise), subtotal_paise, discount_percent,
+            from_paise(discount_paise), discount_paise, from_paise(tax_paise), tax_paise,
+            from_paise(total_paise), total_paise, paid_paise, balance_paise,
+            notes, actor["id"] if actor else None, actor["username"] if actor else "", ts,
         ),
     )
     bill_id = cur.lastrowid
@@ -726,21 +845,61 @@ def create_bill(
             """
             INSERT INTO bill_items (
                 bill_id, medicine_id, medicine_name, generic_name,
-                batch_no, expiry_date, qty, rate, gst_percent, line_total
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                batch_no, expiry_date, qty, rate, rate_paise, gst_percent,
+                line_total, line_total_paise
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 bill_id, it["medicine_id"], it["medicine_name"], it["generic_name"],
-                it["batch_no"], it["expiry_date"], it["qty"], it["rate"],
-                it["gst_percent"], it["line_total"],
+                it["batch_no"], it["expiry_date"], it["qty"], it["rate"], it["rate_paise"],
+                it["gst_percent"], it["line_total"], it["line_total_paise"],
             ),
         )
+    for med_id, total_qty in qty_by_med.items():
         conn.execute(
             "UPDATE medicines SET stock = stock - ?, updated_at = ? WHERE id = ?",
-            (it["qty"], ts, it["medicine_id"]),
+            (total_qty, ts, med_id),
+        )
+
+    if payment_mode == "UDHAAR" and customer_id is not None and balance_paise > 0:
+        conn.execute(
+            "UPDATE customers SET balance_paise = balance_paise + ?, updated_at = ? WHERE id = ?",
+            (balance_paise, ts, customer_id),
+        )
+        conn.execute(
+            """
+            INSERT INTO udhaar_transactions (
+                customer_id, bill_id, tx_type, amount_paise, payment_mode, notes, actor_username, created_at
+            ) VALUES (?, ?, 'DEBIT', ?, 'UDHAAR', ?, ?, ?)
+            """,
+            (
+                customer_id, bill_id, balance_paise,
+                f"Credit bill {bill_no}", actor["username"] if actor else "", ts,
+            ),
         )
 
     return get_bill_detail(conn, bill_id)
+
+
+def _enrich_bill_row(row: sqlite3.Row) -> dict[str, Any]:
+    b = dict(row)
+    b["tax_inclusive"] = bool(b["tax_inclusive"])
+    for p_col, r_col in (
+        ("subtotal_paise", "subtotal"),
+        ("discount_paise", "discount_amount"),
+        ("tax_paise", "tax_amount"),
+        ("total_paise", "total_amount"),
+    ):
+        p_val = int(b.get(p_col) or 0)
+        if p_val == 0 and float(b.get(r_col) or 0) > 0:
+            p_val = to_paise(b[r_col], r_col)
+        b[p_col] = p_val
+        b[r_col] = from_paise(p_val)
+    b["paid_paise"] = int(b.get("paid_paise") or 0)
+    b["balance_paise"] = int(b.get("balance_paise") or 0)
+    b["paid_amount"] = from_paise(b["paid_paise"])
+    b["balance_amount"] = from_paise(b["balance_paise"])
+    return b
 
 
 def list_bills(
@@ -768,7 +927,7 @@ def list_bills(
         """,
         [*params, max(1, min(500, limit)), max(0, offset)],
     ).fetchall()
-    return {"items": [dict(r) for r in rows], "total": total}
+    return {"items": [_enrich_bill_row(r) for r in rows], "total": total}
 
 
 def get_bill_detail(conn: sqlite3.Connection, bill_id: int) -> dict[str, Any]:
@@ -779,14 +938,27 @@ def get_bill_detail(conn: sqlite3.Connection, bill_id: int) -> dict[str, Any]:
     items = conn.execute(
         "SELECT * FROM bill_items WHERE bill_id = ? ORDER BY id ASC", (bill_id,)
     ).fetchall()
-    result = dict(bill)
-    result["tax_inclusive"] = bool(result["tax_inclusive"])
-    result["items"] = [dict(i) for i in items]
+    result = _enrich_bill_row(bill)
+    enriched_items: list[dict[str, Any]] = []
+    for row in items:
+        it = dict(row)
+        rp = int(it.get("rate_paise") or 0) or to_paise(it.get("rate") or 0, "rate")
+        lp = int(it.get("line_total_paise") or 0) or to_paise(it.get("line_total") or 0, "line_total")
+        it["rate_paise"] = rp
+        it["rate"] = from_paise(rp)
+        it["line_total_paise"] = lp
+        it["line_total"] = from_paise(lp)
+        enriched_items.append(it)
+    result["items"] = enriched_items
     return result
 
 
-def void_bill(conn: sqlite3.Connection, bill_id: int) -> dict[str, Any]:
-    """Void a PAID bill and restore its deducted stock back to medicines."""
+def void_bill(
+    conn: sqlite3.Connection,
+    bill_id: int,
+    actor: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Void a PAID bill, restore deducted stock, and reverse any unpaid Udhaar debit."""
     bill = conn.execute("SELECT * FROM bills WHERE id = ?", (bill_id,)).fetchone()
     if not bill:
         raise LookupError("Bill not found")
@@ -801,12 +973,206 @@ def void_bill(conn: sqlite3.Connection, bill_id: int) -> dict[str, Any]:
                 "UPDATE medicines SET stock = stock + ?, updated_at = ? WHERE id = ?",
                 (it["qty"], ts, it["medicine_id"]),
             )
-    conn.execute("UPDATE bills SET status = 'VOID' WHERE id = ?", (bill_id,))
+
+    unpaid_paise = int(bill["balance_paise"] or 0)
+    if unpaid_paise > 0 and bill["customer_id"] is not None:
+        conn.execute(
+            "UPDATE customers SET balance_paise = MAX(0, balance_paise - ?), updated_at = ? WHERE id = ?",
+            (unpaid_paise, ts, bill["customer_id"]),
+        )
+        conn.execute(
+            """
+            INSERT INTO udhaar_transactions (
+                customer_id, bill_id, tx_type, amount_paise, payment_mode, notes, actor_username, created_at
+            ) VALUES (?, ?, 'VOID_REVERSAL', ?, '', ?, ?, ?)
+            """,
+            (
+                bill["customer_id"], bill_id, unpaid_paise,
+                f"Voided bill {bill['bill_no']}", actor["username"] if actor else "", ts,
+            ),
+        )
+
+    conn.execute(
+        "UPDATE bills SET status = 'VOID', balance_paise = 0 WHERE id = ?",
+        (bill_id,),
+    )
     return get_bill_detail(conn, bill_id)
 
 
+def list_customers(conn: sqlite3.Connection, search: str = "") -> list[dict[str, Any]]:
+    """List saved customers for fast billing autocomplete."""
+    if search.strip():
+        like = f"%{search.strip()}%"
+        rows = conn.execute(
+            "SELECT * FROM customers WHERE name LIKE ? OR phone LIKE ? ORDER BY balance_paise DESC, name COLLATE NOCASE ASC LIMIT 30",
+            (like, like),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM customers ORDER BY balance_paise DESC, name COLLATE NOCASE ASC LIMIT 50"
+        ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["balance_amount"] = from_paise(d["balance_paise"])
+        out.append(d)
+    return out
+
+
+def list_udhaar_accounts(
+    conn: sqlite3.Connection,
+    search: str = "",
+    only_pending: bool = True,
+) -> dict[str, Any]:
+    """List customers with Udhaar balances and summary totals."""
+    where_parts: list[str] = []
+    params: list[Any] = []
+    if only_pending:
+        where_parts.append("c.balance_paise > 0")
+    if search.strip():
+        like = f"%{search.strip()}%"
+        where_parts.append("(c.name LIKE ? OR c.phone LIKE ?)")
+        params.extend([like, like])
+
+    where_sql = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
+    rows = conn.execute(
+        f"""
+        SELECT
+            c.*,
+            (SELECT COUNT(*) FROM bills b WHERE b.customer_id = c.id AND b.status = 'PAID' AND b.balance_paise > 0) AS pending_bills_count,
+            (SELECT MAX(created_at) FROM udhaar_transactions t WHERE t.customer_id = c.id) AS last_activity_at
+        FROM customers c
+        {where_sql}
+        ORDER BY c.balance_paise DESC, c.updated_at DESC
+        """,
+        params,
+    ).fetchall()
+
+    items: list[dict[str, Any]] = []
+    for r in rows:
+        d = dict(r)
+        d["balance_amount"] = from_paise(d["balance_paise"])
+        items.append(d)
+
+    summary = conn.execute(
+        "SELECT COALESCE(SUM(balance_paise), 0) AS total_paise, COUNT(*) AS cust_count FROM customers WHERE balance_paise > 0"
+    ).fetchone()
+    return {
+        "items": items,
+        "total_pending_paise": int(summary["total_paise"]),
+        "total_pending_amount": from_paise(summary["total_paise"]),
+        "pending_customers": int(summary["cust_count"]),
+    }
+
+
+def get_udhaar_ledger(conn: sqlite3.Connection, customer_id: int) -> dict[str, Any]:
+    """Return customer profile, open Udhaar bills, and recent ledger transactions."""
+    cust = conn.execute("SELECT * FROM customers WHERE id = ?", (customer_id,)).fetchone()
+    if not cust:
+        raise LookupError("Customer not found")
+
+    tx_rows = conn.execute(
+        """
+        SELECT t.*, b.bill_no
+        FROM udhaar_transactions t
+        LEFT JOIN bills b ON b.id = t.bill_id
+        WHERE t.customer_id = ?
+        ORDER BY t.id DESC
+        LIMIT 80
+        """,
+        (customer_id,),
+    ).fetchall()
+    transactions = []
+    for t in tx_rows:
+        td = dict(t)
+        td["amount"] = from_paise(td["amount_paise"])
+        transactions.append(td)
+
+    open_bills_rows = conn.execute(
+        "SELECT * FROM bills WHERE customer_id = ? AND status = 'PAID' AND balance_paise > 0 ORDER BY id ASC",
+        (customer_id,),
+    ).fetchall()
+
+    cust_dict = dict(cust)
+    cust_dict["balance_amount"] = from_paise(cust_dict["balance_paise"])
+    return {
+        "customer": cust_dict,
+        "open_bills": [_enrich_bill_row(b) for b in open_bills_rows],
+        "transactions": transactions,
+    }
+
+
+def collect_udhaar_payment(
+    conn: sqlite3.Connection,
+    customer_id: int,
+    payload: dict[str, Any],
+    actor: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Collect a full or partial Udhaar payment in CASH or UPI atomically."""
+    cust = conn.execute("SELECT * FROM customers WHERE id = ?", (customer_id,)).fetchone()
+    if not cust:
+        raise LookupError("Customer not found")
+
+    current_balance = int(cust["balance_paise"])
+    if current_balance <= 0:
+        raise ValidationError(f"{cust['name']} has no pending Udhaar balance")
+
+    payment_mode = _normalize_payment_mode(str(payload.get("payment_mode") or "CASH"), allow_udhaar=False)
+    notes = str(payload.get("notes") or "").strip()
+
+    if payload.get("amount_paise") is not None and str(payload.get("amount_paise")).strip() != "":
+        amount_paise = parse_int(payload.get("amount_paise"), field_name="amount_paise")
+    elif payload.get("amount") is not None and str(payload.get("amount")).strip() != "":
+        amount_paise = to_paise(payload.get("amount"), field_name="amount")
+    else:
+        amount_paise = current_balance
+
+    if amount_paise <= 0:
+        raise ValidationError("Payment amount must be greater than 0")
+    if amount_paise > current_balance:
+        raise ValidationError(
+            f"Payment ({from_paise(amount_paise):.2f}) exceeds pending balance ({from_paise(current_balance):.2f})"
+        )
+
+    ts = now_iso()
+    remaining = amount_paise
+    open_bills = conn.execute(
+        "SELECT id, paid_paise, balance_paise FROM bills "
+        "WHERE customer_id = ? AND status = 'PAID' AND balance_paise > 0 ORDER BY id ASC",
+        (customer_id,),
+    ).fetchall()
+    for b in open_bills:
+        if remaining <= 0:
+            break
+        b_bal = int(b["balance_paise"])
+        applied = min(remaining, b_bal)
+        conn.execute(
+            "UPDATE bills SET paid_paise = paid_paise + ?, balance_paise = balance_paise - ? WHERE id = ?",
+            (applied, applied, b["id"]),
+        )
+        remaining -= applied
+
+    conn.execute(
+        "UPDATE customers SET balance_paise = balance_paise - ?, updated_at = ? WHERE id = ?",
+        (amount_paise, ts, customer_id),
+    )
+    conn.execute(
+        """
+        INSERT INTO udhaar_transactions (
+            customer_id, bill_id, tx_type, amount_paise, payment_mode, notes, actor_username, created_at
+        ) VALUES (?, NULL, 'PAYMENT', ?, ?, ?, ?, ?)
+        """,
+        (
+            customer_id, amount_paise, payment_mode,
+            notes or f"Collected via {payment_mode}",
+            actor["username"] if actor else "", ts,
+        ),
+    )
+    return get_udhaar_ledger(conn, customer_id)
+
+
 def get_dashboard_stats(conn: sqlite3.Connection) -> dict[str, Any]:
-    """Return fast KPI metrics and priority alerts for the medical dashboard."""
+    """Return fast KPI metrics, Udhaar totals, collections, and alerts."""
     warning_days = get_warning_days(conn)
     today = date.today()
     today_iso = today.isoformat()
@@ -817,7 +1183,7 @@ def get_dashboard_stats(conn: sqlite3.Connection) -> dict[str, Any]:
         SELECT
             COUNT(*) AS total_medicines,
             COALESCE(SUM(stock), 0) AS total_units,
-            COALESCE(ROUND(SUM(stock * rate), 2), 0) AS inventory_value,
+            COALESCE(SUM(stock * rate_paise), 0) AS inventory_value_paise,
             SUM(CASE WHEN expiry_date < ? THEN 1 ELSE 0 END) AS expired_count,
             SUM(CASE WHEN expiry_date >= ? AND expiry_date <= ? THEN 1 ELSE 0 END) AS expiring_soon_count,
             SUM(CASE WHEN stock > 0 AND stock <= min_stock THEN 1 ELSE 0 END) AS low_stock_count,
@@ -831,59 +1197,83 @@ def get_dashboard_stats(conn: sqlite3.Connection) -> dict[str, Any]:
         """
         SELECT
             COUNT(*) AS today_bills,
-            COALESCE(ROUND(SUM(total_amount), 2), 0) AS today_revenue
+            COALESCE(SUM(total_paise), 0) AS today_billed_paise,
+            COALESCE(SUM(CASE WHEN UPPER(payment_mode) = 'CASH' THEN total_paise ELSE 0 END), 0) AS today_cash_paise,
+            COALESCE(SUM(CASE WHEN UPPER(payment_mode) = 'UPI' THEN total_paise ELSE 0 END), 0) AS today_upi_paise,
+            COALESCE(SUM(CASE WHEN UPPER(payment_mode) = 'UDHAAR' THEN total_paise ELSE 0 END), 0) AS today_udhaar_paise
         FROM bills
         WHERE status = 'PAID' AND substr(created_at, 1, 10) = ?
         """,
         (today_iso,),
     ).fetchone()
 
+    udhaar_collected = conn.execute(
+        """
+        SELECT
+            COALESCE(SUM(amount_paise), 0) AS collected_paise,
+            COALESCE(SUM(CASE WHEN UPPER(payment_mode) = 'CASH' THEN amount_paise ELSE 0 END), 0) AS collected_cash_paise,
+            COALESCE(SUM(CASE WHEN UPPER(payment_mode) = 'UPI' THEN amount_paise ELSE 0 END), 0) AS collected_upi_paise
+        FROM udhaar_transactions
+        WHERE tx_type = 'PAYMENT' AND substr(created_at, 1, 10) = ?
+        """,
+        (today_iso,),
+    ).fetchone()
+
+    udhaar_pending = conn.execute(
+        "SELECT COALESCE(SUM(balance_paise), 0) AS total_paise, COUNT(*) AS cust_count FROM customers WHERE balance_paise > 0"
+    ).fetchone()
+
     all_sales = conn.execute(
         """
         SELECT
             COUNT(*) AS total_bills,
-            COALESCE(ROUND(SUM(total_amount), 2), 0) AS total_revenue
+            COALESCE(SUM(total_paise), 0) AS total_revenue_paise
         FROM bills
         WHERE status = 'PAID'
         """
     ).fetchone()
 
     expiring_rows = conn.execute(
-        """
-        SELECT * FROM medicines
-        WHERE expiry_date <= ?
-        ORDER BY expiry_date ASC
-        LIMIT 8
-        """,
+        "SELECT * FROM medicines WHERE expiry_date <= ? ORDER BY expiry_date ASC LIMIT 8",
         (warn_iso,),
     ).fetchall()
 
     low_stock_rows = conn.execute(
-        """
-        SELECT * FROM medicines
-        WHERE stock <= min_stock
-        ORDER BY stock ASC, name COLLATE NOCASE ASC
-        LIMIT 8
-        """,
+        "SELECT * FROM medicines WHERE stock <= min_stock ORDER BY stock ASC, name COLLATE NOCASE ASC LIMIT 8",
         (),
     ).fetchall()
 
-    recent_bills = conn.execute(
-        "SELECT * FROM bills ORDER BY id DESC LIMIT 6"
-    ).fetchall()
+    recent_bills = conn.execute("SELECT * FROM bills ORDER BY id DESC LIMIT 6").fetchall()
+
+    today_cash_paise = int(sales["today_cash_paise"]) + int(udhaar_collected["collected_cash_paise"])
+    today_upi_paise = int(sales["today_upi_paise"]) + int(udhaar_collected["collected_upi_paise"])
+    today_collection_paise = today_cash_paise + today_upi_paise
+
+    inv_dict = dict(inv)
+    inv_dict["inventory_value"] = from_paise(inv_dict["inventory_value_paise"])
 
     return {
         "warning_days": warning_days,
-        "inventory": dict(inv),
+        "inventory": inv_dict,
         "sales": {
-            "today_bills": sales["today_bills"],
-            "today_revenue": sales["today_revenue"],
-            "total_bills": all_sales["total_bills"],
-            "total_revenue": all_sales["total_revenue"],
+            "today_bills": int(sales["today_bills"]),
+            "today_revenue": from_paise(sales["today_billed_paise"]),
+            "today_collection": from_paise(today_collection_paise),
+            "today_collection_paise": today_collection_paise,
+            "today_cash": from_paise(today_cash_paise),
+            "today_upi": from_paise(today_upi_paise),
+            "today_udhaar": from_paise(sales["today_udhaar_paise"]),
+            "total_bills": int(all_sales["total_bills"]),
+            "total_revenue": from_paise(all_sales["total_revenue_paise"]),
+        },
+        "udhaar": {
+            "pending_paise": int(udhaar_pending["total_paise"]),
+            "pending_amount": from_paise(udhaar_pending["total_paise"]),
+            "pending_customers": int(udhaar_pending["cust_count"]),
         },
         "expiry_alerts": [enrich_medicine(r, warning_days, today) for r in expiring_rows],
         "stock_alerts": [enrich_medicine(r, warning_days, today) for r in low_stock_rows],
-        "recent_bills": [dict(b) for b in recent_bills],
+        "recent_bills": [_enrich_bill_row(b) for b in recent_bills],
     }
 
 

@@ -6,6 +6,8 @@ import json
 import mimetypes
 import queue
 import re
+import tempfile
+from datetime import datetime
 from email.parser import BytesParser
 from email.policy import default as email_policy
 from http.cookies import SimpleCookie
@@ -28,10 +30,11 @@ from app.auth import (
     revoke_user_sessions,
     update_user,
 )
-from app.db import db_session, get_static_dir, init_db
+from app.db import create_sqlite_backup, db_session, get_backup_dir, get_static_dir, init_db
 from app.events import event_bus
 from app.services import (
     ValidationError,
+    collect_udhaar_payment,
     commit_csv_import,
     create_bill,
     create_medicine,
@@ -41,8 +44,11 @@ from app.services import (
     get_bill_detail,
     get_dashboard_stats,
     get_settings,
+    get_udhaar_ledger,
     list_bills,
+    list_customers,
     list_medicines,
+    list_udhaar_accounts,
     parse_biller_csv,
     seed_sample_data,
     update_medicine,
@@ -69,23 +75,15 @@ class HttpError(Exception):
         self.detail = detail
 
 
-def _load_static_cache() -> dict[str, tuple[bytes, str]]:
-    static_dir = get_static_dir()
-    cache: dict[str, tuple[bytes, str]] = {}
-    if not static_dir.exists():
-        return cache
-    for path in static_dir.rglob("*"):
-        if path.is_file():
-            rel = path.relative_to(static_dir).as_posix()
-            ctype, _ = mimetypes.guess_type(str(path))
-            if path.suffix == ".js":
-                ctype = "application/javascript; charset=utf-8"
-            elif path.suffix == ".css":
-                ctype = "text/css; charset=utf-8"
-            elif path.suffix == ".html":
-                ctype = "text/html; charset=utf-8"
-            cache[rel] = (path.read_bytes(), ctype or "application/octet-stream")
-    return cache
+def _guess_content_type(path: Path) -> str:
+    if path.suffix == ".js":
+        return "application/javascript; charset=utf-8"
+    if path.suffix == ".css":
+        return "text/css; charset=utf-8"
+    if path.suffix == ".html":
+        return "text/html; charset=utf-8"
+    ctype, _ = mimetypes.guess_type(str(path))
+    return ctype or "application/octet-stream"
 
 
 class MediBookHTTPServer(ThreadingHTTPServer):
@@ -94,8 +92,27 @@ class MediBookHTTPServer(ThreadingHTTPServer):
 
     def __init__(self, server_address: tuple[str, int]) -> None:
         init_db()
-        self.static_cache = _load_static_cache()
+        self.static_dir = get_static_dir().resolve()
+        self.static_cache: dict[str, tuple[int, bytes, str]] = {}
         super().__init__(server_address, MediBookHandler)
+
+    def get_static_asset(self, rel: str) -> tuple[bytes, str] | None:
+        """Serve static assets from RAM cache and auto-reload if file mtime changes."""
+        target = (self.static_dir / rel).resolve()
+        try:
+            target.relative_to(self.static_dir)
+        except ValueError:
+            return None
+        if not target.is_file():
+            return None
+        mtime_ns = target.stat().st_mtime_ns
+        cached = self.static_cache.get(rel)
+        if cached and cached[0] == mtime_ns:
+            return cached[1], cached[2]
+        data = target.read_bytes()
+        ctype = _guess_content_type(target)
+        self.static_cache[rel] = (mtime_ns, data, ctype)
+        return data, ctype
 
 
 class MediBookHandler(BaseHTTPRequestHandler):
@@ -251,16 +268,17 @@ class MediBookHandler(BaseHTTPRequestHandler):
         try:
             # Static & Health
             if method == "GET" and path == "/":
-                body, ctype = self.server.static_cache.get("index.html", (b"Missing index.html", "text/plain"))
-                self._send_bytes(200, body, ctype, {"Cache-Control": "no-cache"})
+                entry = self.server.get_static_asset("index.html")
+                body, ctype = entry if entry else (b"Missing index.html", "text/plain")
+                self._send_bytes(200, body, ctype, {"Cache-Control": "no-store"})
                 return
 
             if method == "GET" and path.startswith("/static/"):
                 rel = path[len("/static/"):].lstrip("/")
-                entry = self.server.static_cache.get(rel)
+                entry = self.server.get_static_asset(rel)
                 if not entry:
                     raise HttpError(404, "Static asset not found")
-                self._send_bytes(200, entry[0], entry[1], {"Cache-Control": "no-cache"})
+                self._send_bytes(200, entry[0], entry[1], {"Cache-Control": "no-store"})
                 return
 
             if method == "GET" and path == "/api/health":
@@ -521,6 +539,8 @@ class MediBookHandler(BaseHTTPRequestHandler):
                     )
                 event_bus.publish("bills_updated", {"bill_id": bill["id"], "bill_no": bill["bill_no"]})
                 event_bus.publish("inventory_updated", {})
+                if bill["payment_mode"] == "UDHAAR":
+                    event_bus.publish("udhaar_updated", {"customer_id": bill.get("customer_id")})
                 self._send_json(201, bill)
                 return
 
@@ -529,10 +549,11 @@ class MediBookHandler(BaseHTTPRequestHandler):
                 actor = self._require_perm("can_void_bills")
                 bill_id = int(m.group(1))
                 with db_session() as conn:
-                    bill = void_bill(conn, bill_id)
+                    bill = void_bill(conn, bill_id, actor=actor)
                     log_audit(conn, actor, "BILL_VOIDED", bill["bill_no"], "Stock restored to shelf")
                 event_bus.publish("bills_updated", {"bill_id": bill_id, "status": "VOID"})
                 event_bus.publish("inventory_updated", {})
+                event_bus.publish("udhaar_updated", {})
                 self._send_json(200, bill)
                 return
 
@@ -542,6 +563,84 @@ class MediBookHandler(BaseHTTPRequestHandler):
                 with db_session() as conn:
                     data = get_bill_detail(conn, int(m.group(1)))
                 self._send_json(200, data)
+                return
+
+            # Customers & Udhaar Ledger
+            if method == "GET" and path == "/api/customers":
+                self._require_perm("can_bill", "can_view_reports", any_of=True)
+                with db_session() as conn:
+                    items = list_customers(conn, search=qstr("search", ""))
+                self._send_json(200, {"items": items})
+                return
+
+            if method == "GET" and path == "/api/udhaar":
+                self._require_perm("can_bill", "can_view_reports", any_of=True)
+                only_pending = qstr("pending", "1") != "0"
+                with db_session() as conn:
+                    data = list_udhaar_accounts(conn, search=qstr("search", ""), only_pending=only_pending)
+                self._send_json(200, data)
+                return
+
+            m = re.fullmatch(r"/api/udhaar/(\d+)", path)
+            if m and method == "GET":
+                self._require_perm("can_bill", "can_view_reports", any_of=True)
+                with db_session() as conn:
+                    data = get_udhaar_ledger(conn, int(m.group(1)))
+                self._send_json(200, data)
+                return
+
+            m = re.fullmatch(r"/api/udhaar/(\d+)/collect", path)
+            if m and method == "POST":
+                actor = self._require_perm("can_bill")
+                customer_id = int(m.group(1))
+                payload = self._read_json()
+                with db_session() as conn:
+                    ledger = collect_udhaar_payment(conn, customer_id, payload, actor=actor)
+                    log_audit(
+                        conn,
+                        actor,
+                        "UDHAAR_COLLECTED",
+                        ledger["customer"]["name"],
+                        f"Collected via {payload.get('payment_mode', 'CASH')}",
+                    )
+                event_bus.publish("udhaar_updated", {"customer_id": customer_id})
+                event_bus.publish("bills_updated", {})
+                self._send_json(200, ledger)
+                return
+
+            # 1-Click SQLite Local Backup / Export
+            if method == "GET" and path == "/api/backup/sqlite":
+                actor = self._require_perm("can_manage_settings", "can_view_reports", "can_manage_users", any_of=True)
+                stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                filename = f"medibook_backup_{stamp}.db"
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    snap = create_sqlite_backup(Path(tmpdir) / filename)
+                    raw = snap.read_bytes()
+                with db_session() as conn:
+                    log_audit(conn, actor, "DB_BACKUP_DOWNLOAD", filename, f"{len(raw)} bytes")
+                self._send_bytes(
+                    200,
+                    raw,
+                    "application/x-sqlite3",
+                    {
+                        "Content-Disposition": f'attachment; filename="{filename}"',
+                        "Cache-Control": "no-store",
+                    },
+                )
+                return
+
+            if method == "POST" and path == "/api/backup/local":
+                actor = self._require_perm("can_manage_settings", "can_view_reports", "can_manage_users", any_of=True)
+                payload = self._read_json()
+                target_dir_raw = str(payload.get("target_dir") or "").strip()
+                dest_dir = Path(target_dir_raw) if target_dir_raw else get_backup_dir()
+                stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                filename = f"medibook_backup_{stamp}.db"
+                snap = create_sqlite_backup(dest_dir / filename)
+                size_bytes = snap.stat().st_size
+                with db_session() as conn:
+                    log_audit(conn, actor, "DB_BACKUP_LOCAL", str(snap), f"{size_bytes} bytes")
+                self._send_json(200, {"backup_path": str(snap), "filename": filename, "size_bytes": size_bytes})
                 return
 
             raise HttpError(404, f"Endpoint not found: {method} {path}")
